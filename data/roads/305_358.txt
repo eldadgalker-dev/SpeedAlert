@@ -1,4 +1,4 @@
-# OpenStreetMap contributors (ODbL), via Overpass API; ways 312199
+# OpenStreetMap contributors (ODbL), via Overpass API; ways 313153
 0 1 3051053 3588550 -359 271 -762 610
 0 1 3056996 3579912 -339 1033 -38 88 -3840 5722 -45 49 -796 644 -424 540 -461 562
 110 0 3049552 3579983 918 -18 583 19 6208 -110
