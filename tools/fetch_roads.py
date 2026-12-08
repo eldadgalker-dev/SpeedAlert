@@ -9,6 +9,17 @@ being matched instead (field report 2026-10-29: "50" in the middle of the Ayalon
 roads are left out, and so are untagged ramps (`_link`): an unknown ramp beside a tagged highway
 hid the highway's limit (photos of 2026-11-12, Ayalon and road 1: no limit within 20 m of a ramp).
 
+Database fixes (user decision 2026-12-08, Q1 "50 in urban roads only"):
+- An untagged primary, secondary or tertiary road gets 50 only when both of its ends touch a street
+  whose limit is 50 or less (a road inside a town); else it stays 0. Tertiary roads are not 50 by
+  class alone: about 6,900 km of them touch no town street (user, 2026-12-08: "like primary").
+- A limit below 20 is treated as unknown (0); a limit that is not a multiple of 10 (25, 35, 55, 64...)
+  is rounded up to the next multiple of 10.
+- A short way (< 60 m) whose limit differs from its two neighbours of the same road class, when
+  each end has exactly one such neighbour and both have the same known limit, takes that limit.
+- A short one-way ramp (< 80 m) takes the limit of the ways it leads into, when they all have one
+  known limit (other ramps ignored).
+
 Signs photographed by the user correct the table where OpenStreetMap is wrong: each entry of
 data/sign_overrides.json (`lat`, `lon` of the sign, `heading` of travel, `limit`, `max_m`) sets
 `limit` from the sign onward along the road, until the tagged limit changes, the road ends or
@@ -58,16 +69,95 @@ def fetch():
     sys.exit("all Overpass attempts failed")
 
 
+def normal_limit(v):
+    """Below 20 is unknown (0); a value off the 10 km/h grid is rounded up (2026-12-08)."""
+    if v < 20:
+        return 0
+    return -(-v // 10) * 10
+
+
 def limit_of(tags):
     v = parse_speed(tags.get("maxspeed"))
     if v is not None:
-        return v
+        return normal_limit(v) if 5 <= v <= 130 else v
     hw = tags.get("highway", "")
     if hw == "residential":
         return 50
     if hw in MAIN:
         return 0  # unknown: blocks the match, never alerts
     return None
+
+
+SANDWICH_M = 60.0
+LINK_M = 80.0
+
+
+def _length(g):
+    return sum(_dist(a, b) for a, b in zip(g, g[1:]))
+
+
+def _oneway(t):
+    v = t.get("oneway", "")
+    if v in ("yes", "1", "true"):
+        return 1
+    if v == "-1":
+        return -1
+    if v == "no":
+        return 0
+    if t.get("junction") in ("roundabout", "circular") or t.get("highway") in ("motorway", "motorway_link"):
+        return 1
+    return 0
+
+
+def fix_topology(ways, log=lambda m: print(m, file=sys.stderr)):
+    """ways: dicts with `limit`, `urban`, `link`, `hw` (class without _link), `oneway`, `untagged`, `geom`.
+    Applies the urban default, the sandwich fix and the short-ramp fix in place; returns counts."""
+    at = {}  # point -> [(way index, is end)]
+    for i, w in enumerate(ways):
+        g = w["geom"]
+        for k, p in enumerate(g):
+            at.setdefault(p, []).append((i, k == 0 or k == len(g) - 1))
+    counts = {"urban50": 0, "sandwich": 0, "link": 0}
+    # 1. Untagged main roads inside towns (Q1, 2026-12-08).
+    slow = {p for p, lst in at.items() if any(0 < ways[i]["limit"] <= 50 and not ways[i]["link"] for i, _ in lst)}
+    for w in ways:
+        if not w.get("untagged") or w["link"] or w["limit"] != 0:
+            continue
+        if w["hw"] in ("primary", "secondary", "tertiary") and w["geom"][0] in slow and w["geom"][-1] in slow:
+            w["limit"] = 50; w["urban"] = True; counts["urban50"] += 1
+    # 2. Short sandwiched ways take the limit of both neighbours.
+    new = {}
+    for i, w in enumerate(ways):
+        if w["link"] or _length(w["geom"]) >= SANDWICH_M:
+            continue
+        sides = []
+        for p in (w["geom"][0], w["geom"][-1]):
+            nb = [j for j, end in at.get(p, []) if j != i and end and not ways[j]["link"] and ways[j]["hw"] == w["hw"]]
+            sides.append(nb)
+        if all(len(nb) == 1 for nb in sides) and sides[0][0] != sides[1][0]:
+            a, b = ways[sides[0][0]]["limit"], ways[sides[1][0]]["limit"]
+            if a == b and a > 0 and a != w["limit"]:
+                new[i] = a
+    for i, v in new.items():
+        ways[i]["limit"] = v; ways[i]["urban"] = v <= 60 or ways[i]["hw"] in URBAN_HW
+    counts["sandwich"] = len(new)
+    # 3. Short one-way ramps take the limit of the ways they lead into.
+    new = {}
+    for i, w in enumerate(ways):
+        if not w["link"] or not w["oneway"] or _length(w["geom"]) >= LINK_M:
+            continue
+        end = w["geom"][-1] if w["oneway"] > 0 else w["geom"][0]
+        lims = {ways[j]["limit"] for j, _ in at.get(end, []) if j != i and not ways[j]["link"]}
+        if len(lims) == 1:
+            v = lims.pop()
+            if v > 0 and v != w["limit"]:
+                new[i] = v
+    for i, v in new.items():
+        ways[i]["limit"] = v; ways[i]["urban"] = v <= 60 or ways[i]["hw"] in URBAN_HW
+    counts["link"] = len(new)
+    log(f"fixes: untagged urban roads set to 50: {counts['urban50']}, sandwich ways: {counts['sandwich']}, "
+        f"short ramps: {counts['link']}")
+    return counts
 
 
 def simplify(pts):
@@ -198,8 +288,10 @@ def build(data, overrides=()):
             continue
         hw = t.get("highway", "").removesuffix("_link")
         ways.append({"limit": limit, "urban": limit <= 60 or hw in URBAN_HW,
-                     "link": t.get("highway", "").endswith("_link"),
+                     "link": t.get("highway", "").endswith("_link"), "hw": hw, "oneway": _oneway(t),
+                     "untagged": parse_speed(t.get("maxspeed")) is None,
                      "geom": [(g["lat"], g["lon"]) for g in w["geometry"]]})
+    fix_topology(ways)
     if overrides:
         ways = apply_overrides(ways, overrides)
     lines, kept = [], 0
