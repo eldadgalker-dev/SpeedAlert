@@ -24,7 +24,7 @@ import kotlin.math.roundToInt
  * What to say; [repeat] alerts are spoken again and again while they last, the others once.
  * [key] names the event, so the repeats of one event get one beep instead of three.
  */
-data class Alert(val text: String, val repeat: Boolean, val key: String? = null)
+data class Alert(val text: String, val repeat: Boolean, val key: String? = null, val limit: Int? = null)
 
 class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
     private class State(var lastDist: Double, var announced: Boolean = false, var passed: Boolean = false, var closing: Boolean = false,

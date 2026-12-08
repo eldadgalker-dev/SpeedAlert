@@ -170,9 +170,8 @@ class MainActivity : Activity() {
                 finishAndRemoveTask()
             }, LinearLayout.LayoutParams(0, px(52), 1f))
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(10) })
-        body.addView(button("יומן שימוש: מעבד וסוללה", pal.card, pal.text, 15f) { showUsageLog() },
-            LinearLayout.LayoutParams(-1, px(52)).apply { topMargin = px(10) })
-        body.addView(button("יומן שלטי מהירות", pal.card, pal.text, 15f) { showSignLog() },
+        // All the logs on a screen of their own (user request 2026-12-08).
+        body.addView(button("יומנים", pal.card, pal.text, 15f) { showLogs() },
             LinearLayout.LayoutParams(-1, px(52)).apply { topMargin = px(10) })
         body.addView(button(getString(R.string.help_page), pal.card, pal.text, 15f) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL)))
@@ -442,6 +441,54 @@ class MainActivity : Activity() {
             .setOnCancelListener { photo.delete() }
             .setOnDismissListener { stopSignFixes() }
             .show()
+    }
+
+    /** A full screen with every log of the app (user request 2026-12-08). */
+    private fun showLogs() {
+        val d = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(pal.bg)
+            setPadding(px(20), px(20), px(20), px(20))
+            addView(text(22f, pal.text, "יומנים").apply { setTypeface(typeface, Typeface.BOLD); setPadding(0, 0, 0, px(12)) })
+            for ((label, open) in listOf<Pair<String, () -> Unit>>(
+                "יומן הודעות מהירות מותרת: זמן ומיקום" to { showLimitLog() },
+                "יומן שימוש: מעבד וסוללה" to { showUsageLog() },
+                "יומן שלטי מהירות" to { showSignLog() },
+            )) addView(button(label, pal.card, pal.text, 15f, open), LinearLayout.LayoutParams(-1, px(56)).apply { topMargin = px(10) })
+            addView(button("חזרה", pal.card, pal.text, 15f) { d.dismiss() },
+                LinearLayout.LayoutParams(-1, px(52)).apply { topMargin = px(24) })
+        }
+        d.setContentView(ScrollView(this).apply { setBackgroundColor(pal.bg); addView(col) })
+        d.show()
+    }
+
+    /** Every "מהירות מותרת" said, with time and place; "שלח" hands the file to the phone's share sheet. */
+    private fun showLimitLog() {
+        val view = TextView(this).apply {
+            text = LimitLog.report(this@MainActivity)
+            textSize = 12f; setTextIsSelectable(true); setPadding(px(16), px(8), px(16), px(8))
+            textDirection = View.TEXT_DIRECTION_LTR
+        }
+        AlertDialog.Builder(this)
+            .setTitle("יומן הודעות מהירות מותרת")
+            .setView(ScrollView(this).apply { addView(view) })
+            .setPositiveButton("שלח") { _, _ -> shareLimitLog() }
+            .setNegativeButton("סגור", null)
+            .show()
+    }
+
+    private fun shareLimitLog() {
+        val f = LimitLog.file(this)
+        if (!f.exists()) return
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "SpeedAlert limit log ${BuildConfig.VERSION_NAME}")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, "שליחת יומן המהירות המותרת"))
     }
 
     /** The sign log; "שלח" hands the table and the photos to the phone's share sheet. */

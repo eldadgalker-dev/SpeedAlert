@@ -14,7 +14,7 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
 - Main screen: battery (estimate from the app's CPU and GPS time) and CPU of this app only, over the
   last minutes (up to 10); dates as dd/mm/yyyy.
 - Usage log on the phone (filesDir/logs/usage-log.csv), kept across starts: every 15 minutes while running,
-  and at start and stop, the app version, battery, CPU share and estimated drain. The "יומן שימוש" button
+  and at start and stop, the app version, battery, CPU share and estimated drain. The usage log on the "יומנים" screen
   shows totals overall and per version and hands the file to the phone's share sheet; the app sends nothing.
 - Speed-sign photos: the "צילום שלט מהירות" button opens the app's own camera screen (SignCameraActivity,
   CameraX, CAMERA permission): pinch zoom, touch to focus and read around that point (yellow circle), a double tap on the circle shoots, live reading; the shutter
@@ -60,6 +60,17 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
   the limit ("חריגת מהירות. מהירות נוכחית 95."), until the speed is back within the last limit
   and "מהירות תקינה." is said (field report 2026-11-20).
 - Every change of the road limit during the drive is said once with one beep: "מהירות מותרת 90."
+  A new limit is said only after it held for 60 m of travel, judged 60 m further ahead so it is not
+  late, and a fix whose point ahead is off the road (a sharp turn) says nothing: a short link or a
+  parallel road at a merge is not announced (database check 2026-12-08, ramp by Azrieli Rishonim).
+  It cuts any other message at once; "מהירות תקינה" cuts everything, a limit change included.
+  A limit already said by another sentence ("מהירות תקינה. מותרת 50.", a speeding alert) is not
+  said again by itself. Every limit said is logged with the exact time and place
+  (filesDir/logs/limit-log.csv: time to the millisecond, lat/lon, accuracy, speed, heading, metres ahead).
+- "התרעת מהירות פעילה" is said at the start of every drive (first fix at driving speed after 10 minutes without one).
+- With a car hands-free (Bluetooth) connected, sentences and beeps play on the phone's own speaker only;
+  the car's audio is not ducked and its volume is not touched (Android 9 and later).
+- The "יומנים" button opens a screen with every log: speed-limit messages, usage, speed signs.
 - Timing: the limit for these messages is the one where the car will be when the middle of the
   sentence is heard (fix age, beeps, speech start and pace, the confirming fix), so a change is
   said before it, and a speeding alert is not given for a limit the car will have left by then.

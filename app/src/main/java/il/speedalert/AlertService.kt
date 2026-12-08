@@ -18,10 +18,12 @@ import android.hardware.TriggerEvent
 import android.hardware.TriggerEventListener
 import android.location.Location
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
@@ -60,6 +62,8 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     private val once = ArrayDeque<Alert>()           // one-time alerts waiting for the voice
     private var beepsUntil = 0L                      // the voice waits for the beeps to end
     private var speakingKey: String? = null          // event of the announcement being beeped or spoken
+    private var speakingRank = 0                     // [rank] of the announcement under way
+    private var player: MediaPlayer? = null          // a sentence played on the phone's speaker (car hands-free connected)
     private val beeps = EventBeeps()
     @Volatile private var talkingUntil = 0L          // own record of the sentence under way (onDone clears it)
     @Volatile private var talkingId: String? = null
@@ -284,9 +288,12 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         // the end of each sentence is taken from the engine's own callbacks, with [MAX_TALK_MS] as a cap.
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) { if (id == talkingId) ttsStartedAt = System.currentTimeMillis() }
-            override fun onDone(id: String?) { learnTiming(id); ended(id) }
-            @Deprecated("API 21") override fun onError(id: String?) { main.post { if (id == talkingId) failed(talkingText) } }
-            override fun onError(id: String?, code: Int) { main.post { if (id == talkingId) failed(talkingText) } }
+            override fun onDone(id: String?) {
+                if (id != null && id.startsWith(FILE_ID)) { main.post { playFile(id.removePrefix(FILE_ID)) }; return }
+                learnTiming(id); ended(id)
+            }
+            @Deprecated("API 21") override fun onError(id: String?) { main.post { if (id == talkingId || id == FILE_ID + talkingId) failed(talkingText) } }
+            override fun onError(id: String?, code: Int) { main.post { if (id == talkingId || id == FILE_ID + talkingId) failed(talkingText) } }
             override fun onStop(id: String?, interrupted: Boolean) = ended(id)
         })
         ttsReady = true
@@ -304,8 +311,10 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         }
         if (powerSaving(loc, speedKmh)) return
         // A newer version is said at the start of every drive (user request 2026-11-20); the start asks for it at once.
-        updateNotice.onFix(speedKmh >= DRIVING_KMH, System.currentTimeMillis(), AppUpdate.available != null)
-            ?.let { once.addLast(it) }
+        val update = updateNotice.onFix(speedKmh >= DRIVING_KMH, System.currentTimeMillis(), AppUpdate.available != null)
+        // "התרעת מהירות פעילה" at the start of every drive (user request 2026-12-08), before the version notice.
+        if (updateNotice.started) once.addLast(Alert(UpdateNotice.ACTIVE_TEXT, repeat = false, key = UpdateNotice.ACTIVE_KEY))
+        update?.let { once.addLast(it) }
         if (updateNotice.started) AppUpdate.poll(this, VersionSchedule.RESUME_MS) { main.post { if (running) notifyVersion(it) } }
         val heading = if (loc.hasBearing() && speedKmh >= CameraWatcher.MIN_SPEED_KMH) loc.bearing.toDouble() else null
         speed = speedKmh
@@ -324,12 +333,25 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
             HandlerCompat.postDelayed(main, { passSound() }, PASS, (ms - age).coerceAtLeast(0))
         }
         // A change of the limit is said first, the alerts of this fix follow (user request 2026-11-20).
-        val alerts = listOfNotNull(limits.onLocation(lat, lon, speedKmh, heading),
+        val limitAlert = limits.onLocation(lat, lon, speedKmh, heading)
+        // Every limit change is logged with the exact time and place (user request 2026-12-08).
+        limitAlert?.limit?.let { LimitLog.add(this, it, loc, speedKmh, heading, limits.aheadM(speedKmh)) }
+        val alerts = listOfNotNull(limitAlert,
             camera, busLanes.onLocation(lat, lon, speedKmh, heading),
             average.onLocation(lat, lon, speedKmh, heading, loc.time),
             parking.onLocation(lat, lon, speedKmh, loc.time),
             if (camera?.repeat == true) null else speeding.onLocation(lat, lon, speedKmh, heading))
-        alerts.filter { !it.repeat }.forEach { once.addLast(it) }
+        val now0 = System.currentTimeMillis()
+        for (a in alerts.filter { !it.repeat }) {
+            val r = rank(a)
+            if (r == 0) { once.addLast(a); continue }
+            // A limit change cuts whatever is playing; "מהירות תקינה" cuts everything, a limit change
+            // included (user request 2026-12-08). Waiting limit changes give way to the newer sentence.
+            once.removeAll { it.key == LimitWatcher.KEY }
+            if (r == 2) once.removeAll { rank(it) == 2 }
+            once.addFirst(a)
+            if (speakingRank < r && (now0 < talkingUntil || now0 < beepsUntil)) cancelVoice()
+        }
         // GPS once a second only near a camera or while an alert lasts; every [SLOW_MS] elsewhere.
         val wantFast = alerts.isNotEmpty() || watcher.nearestM < if (fast) FAST_EXIT_M else FAST_ENTER_M
         if (wantFast != fast) { fast = wantFast; requestLocation(saving = false) }
@@ -337,10 +359,8 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         val now = System.currentTimeMillis()
         beeps.tick(once.map { it.key } + repeating?.key + speakingKey, now)
         // A camera silences the speed messages at once, until it is passed (user request 2026-11-02).
-        if (camera?.repeat == true && speakingKey in SPEED_KEYS) {
-            cancelVoice()
-            once.removeAll { it.key == SpeedingWatcher.KEY }
-        }
+        // "מהירות תקינה" is not cut by a camera (user request 2026-12-08: it overrides every other message).
+        if (camera?.repeat == true && speakingKey in SPEED_KEYS && speakingRank < 2) cancelVoice()
         if (now < talkingUntil || now < beepsUntil) return
         // Continuous: the next sentence (with fresh distance and speed) starts as soon as the last ends.
         val next = once.removeFirstOrNull() ?: repeating
@@ -350,8 +370,14 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
             return
         }
         lastAlert = next.text
+        // A sentence that says the limit is not followed by "מהירות מותרת" of the same limit (user request 2026-12-08).
+        if (next.key != LimitWatcher.KEY) next.limit?.let { l ->
+            limits.heard(l)
+            once.removeAll { it.key == LimitWatcher.KEY && it.limit == l }
+        }
         // Three beeps open every event, one beep before each further sentence of it (user requests 2026-11-02, 2026-11-08).
         speakingKey = next.key
+        speakingRank = rank(next)
         beepThenSpeak(next.text, beeps.forNext(next, now))
     }
 
@@ -359,10 +385,13 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     private fun beepThenSpeak(text: String, beeps: Int = EventBeeps.FIRST) {
         maximise()
         beepsUntil = System.currentTimeMillis() + beeps * BEEP_GAP_MS
-        val t = runCatching { ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME) }.getOrNull()
+        val spk = carSpeaker()
+        val t = if (spk != null) null else runCatching { ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME) }.getOrNull()
         tone?.let { runCatching { it.release() } }
         tone = t
-        for (i in 0 until beeps) HandlerCompat.postDelayed(main, { t?.startTone(ToneGenerator.TONE_CDMA_HIGH_L, BEEP_MS) }, VOICE, i * BEEP_GAP_MS)
+        for (i in 0 until beeps) HandlerCompat.postDelayed(main, {
+            if (spk != null) squareWave(BEEP_MS, spk) { 1400 } else t?.startTone(ToneGenerator.TONE_CDMA_HIGH_L, BEEP_MS)
+        }, VOICE, i * BEEP_GAP_MS)
         // Beeps only (switch on the main screen, user request 2026-11-08): no sentence, a pause instead.
         if (beepsOnly) beepsUntil += BEEPS_ONLY_PAUSE_MS
         HandlerCompat.postDelayed(main, { runCatching { t?.release() }; if (tone === t) tone = null; if (!beepsOnly) speak(text) },
@@ -374,11 +403,73 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         main.removeCallbacksAndMessages(VOICE)
         tone?.let { runCatching { it.release() } }; tone = null
         if (ttsReady) tts.stop()
+        player?.let { runCatching { it.stop(); it.release() } }; player = null
         talkingUntil = 0
         pending = null
         beepsUntil = 0
         speakingKey = null
+        speakingRank = 0
     }
+
+    /** 2: "מהירות תקינה", above everything; 1: a limit change, above every other message; 0: the rest. */
+    private fun rank(a: Alert) = when {
+        a.key == SpeedingWatcher.KEY && !a.repeat -> 2
+        a.key == LimitWatcher.KEY -> 1
+        else -> 0
+    }
+
+    /**
+     * The phone's own speaker when a car hands-free (Bluetooth) is connected, else null (user request
+     * 2026-12-08: "לא להתפרץ לדיבורית אלא להשמיע את ההודעות ברמקול הטלפון"). Then the sentences and
+     * beeps are played on that speaker only, the car's audio is neither ducked nor turned up.
+     */
+    private fun carSpeaker(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < 28) return null   // MediaPlayer.setPreferredDevice
+        val outs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val car = outs.any { it.type in CAR_TYPES || (Build.VERSION.SDK_INT >= 31 && it.type in BLE_TYPES) }
+        return if (car) outs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else null
+    }
+
+    /** A square wave of [ms] on [device] (the phone's speaker); [freq] gives the tone at each sample. */
+    private fun squareWave(ms: Int, device: AudioDeviceInfo?, freq: (Int) -> Int): Boolean {
+        val rate = 22050
+        val n = rate * ms / 1000
+        val pcm = ShortArray(n) { i -> if (i * 2 * freq(i) / rate % 2 == 0) Short.MAX_VALUE else Short.MIN_VALUE }
+        val track = runCatching {
+            AudioTrack.Builder().setAudioAttributes(ALERT_AUDIO)
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(n * 2).build()
+                .apply { device?.let { setPreferredDevice(it) }; write(pcm, 0, n); play() }
+        }.getOrNull() ?: return false
+        main.postDelayed({ track.release() }, ms + 300L)
+        return true
+    }
+
+    /** Plays the sentence the engine wrote to [sayFile] on the phone's speaker. */
+    private fun playFile(id: String) {
+        if (id != talkingId) return   // cut meanwhile
+        val spk = carSpeaker()
+        player?.let { runCatching { it.release() } }
+        player = runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(ALERT_AUDIO)
+                setDataSource(sayFile().path)
+                if (spk != null && Build.VERSION.SDK_INT >= 28) setPreferredDevice(spk)
+                prepare()
+                setOnCompletionListener { mp ->
+                    learnTiming(id); ended(id)
+                    runCatching { mp.release() }; if (player === mp) player = null
+                }
+                setOnErrorListener { _, _, _ -> failed(talkingText); true }
+                ttsStartedAt = System.currentTimeMillis()
+                start()
+            }
+        }.getOrNull()
+        if (player == null) failed(talkingText)
+    }
+
+    private fun sayFile() = java.io.File(cacheDir, "say.wav")
 
     /**
      * 10 m before the camera (user requests 2026-11-02, 2026-11-09): a long two-tone square wave, another sound
@@ -387,21 +478,9 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     private fun passSound() {
         cancelVoice()
         maximise()
-        val rate = 22050
-        val n = rate * PASS_MS / 1000
-        val pcm = ShortArray(n) { i ->
-            val f = if (i * 4 / rate % 2 == 0) 1400 else 1000   // alternates every 250 ms
-            if (i * 2 * f / rate % 2 == 0) Short.MAX_VALUE else Short.MIN_VALUE
-        }
-        val track = runCatching {
-            AudioTrack.Builder().setAudioAttributes(ALERT_AUDIO)
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(n * 2).build()
-                .apply { write(pcm, 0, n); play() }
-        }.getOrNull() ?: return
+        // Alternates 1400 / 1000 Hz every 250 ms.
+        if (!squareWave(PASS_MS, carSpeaker()) { i -> if (i * 4 / 22050 % 2 == 0) 1400 else 1000 }) return
         beepsUntil = System.currentTimeMillis() + PASS_MS + 200
-        main.postDelayed({ track.release() }, PASS_MS + 300L)
     }
 
     /** "Do not disturb" set to total silence blocks even the alarm stream; report it. */
@@ -421,19 +500,26 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         talkingText = text
         spokeAt = System.currentTimeMillis()
         talkingUntil = spokeAt + MAX_TALK_MS
+        // Car hands-free connected: the sentence is written to a file and played on the phone's speaker.
+        if (carSpeaker() != null) {
+            if (tts.synthesizeToFile(text, Bundle(), sayFile(), FILE_ID + id) != TextToSpeech.SUCCESS) failed(text)
+            return
+        }
         val params = Bundle().apply { putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ALARM) }
         if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) != TextToSpeech.SUCCESS) failed(text)
     }
 
     private fun maximise() {
-        for (stream in intArrayOf(AudioManager.STREAM_ALARM, AudioManager.STREAM_MUSIC)) {
+        // With a car hands-free connected the car's audio is left alone: no media volume, no audio focus.
+        val car = carSpeaker() != null
+        for (stream in if (car) intArrayOf(AudioManager.STREAM_ALARM) else intArrayOf(AudioManager.STREAM_ALARM, AudioManager.STREAM_MUSIC)) {
             saved.getOrPut(stream) { audio.getStreamVolume(stream) }
             runCatching {
                 audio.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
                 audio.setStreamVolume(stream, audio.getStreamMaxVolume(stream), 0)
             }
         }
-        if (focus == null) {
+        if (focus == null && !car) {
             focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(ALERT_AUDIO).build()
                 .also { audio.requestAudioFocus(it) }
@@ -586,6 +672,9 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
             Handler(Looper.getMainLooper()).postDelayed({ start(ctx) }, 800)
         }
         private val SPEED_KEYS = setOf(SpeedingWatcher.KEY, AverageSpeedWatcher.KEY)
+        private const val FILE_ID = "file-"
+        private val CAR_TYPES = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        private val BLE_TYPES = setOf(26 /* TYPE_BLE_HEADSET */, 27 /* TYPE_BLE_SPEAKER */)
         private val VOICE = Any()   // token of the beeps and the sentence, for cancelVoice()
         private val PASS = Any()
         private const val BEEP_MS = 180

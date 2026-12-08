@@ -197,18 +197,49 @@ class CameraWatcherTest {
         assertNotNull(early.onLocation(32.0095, 34.8, 90.0, 0.0))          // without timing: the road under the car
     }
 
+    @Test fun aLimitAlreadySaidIsNotSaidAgainByItself() {
+        // User request 2026-12-08: after "מהירות תקינה. מותרת 50." no "מהירות מותרת 50." right after.
+        val roads = Roads.parse("# test\n50 1 3200000 3480000 1000 0\n")
+        val w = LimitWatcher().apply { this.roads = roads }
+        w.heard(50)
+        repeat(5) { assertNull(w.onLocation(32.002, 34.8, 50.0, 0.0)) }
+        val s = SpeedingWatcher(penalties).apply { this.roads = roads }
+        repeat(2) { s.onLocation(32.002, 34.8, 85.0, 0.0) }
+        assertEquals(50, s.onLocation(32.002, 34.8, 85.0, 0.0)!!.limit)   // the alert carries the limit it says
+        assertEquals(50, s.onLocation(32.002, 34.8, 50.0, 0.0)!!.limit)   // and so does "מהירות תקינה. מותרת 50."
+    }
+
+    @Test fun limitLogLineHasExactTimeAndPlace() {
+        val l = LimitLog.line(0L, 70, 31.9876543, 34.7712346, 4.2f, 63.4, 12.0, 41.6).split(",")
+        assertEquals(LimitLog.HEADER.split(",").size, l.size)
+        assertTrue(l[0].matches(Regex("""\d\d/\d\d/\d{4} \d\d:\d\d:\d\d\.\d{3}""")))
+        assertEquals(listOf("70", "31.987654", "34.771235", "4", "63", "12", "42"), l.drop(2))
+    }
+
     @Test fun limitIsSaidAtEveryChange() {
         val roads = Roads.parse("# test\n50 1 3200000 3480000 1000 0\n90 0 3201000 3480000 2000 0\n")
         val w = LimitWatcher().apply { this.roads = roads }
-        assertNull(w.onLocation(32.002, 34.8, 50.0, 0.0))                  // first fix: confirming
-        assertEquals("מהירות מותרת 50.", w.onLocation(32.0021, 34.8, 50.0, 0.0)!!.text)
-        assertNull(w.onLocation(32.0022, 34.8, 50.0, 0.0))                 // said once
-        assertNull(w.onLocation(32.012, 34.9, 50.0, 0.0))                  // no road: keeps the last limit
-        assertNull(w.onLocation(32.012, 34.8, 80.0, 0.0))                  // 90 road: confirming
-        val a = w.onLocation(32.0121, 34.8, 80.0, 0.0)!!
-        assertEquals("מהירות מותרת 90.", a.text)
-        assertTrue(!a.repeat)
-        assertNull(w.onLocation(32.0122, 34.8, 80.0, null))                // standing still: nothing
+        val said = mutableListOf<Pair<Double, String>>()
+        var lat = 32.0010
+        while (lat < 32.0200) {                                       // a fix every 11 m
+            w.onLocation(lat, 34.8, 60.0, 0.0)?.let { assertTrue(!it.repeat); said += lat to it.text }
+            lat += 0.0001
+        }
+        assertEquals(listOf("מהירות מותרת 50.", "מהירות מותרת 90."), said.map { it.second })
+        assertTrue(said[1].first < 32.0100)                           // said before the change, not after
+        assertNull(w.onLocation(32.0122, 34.9, 60.0, 0.0))            // no road: keeps the last limit
+        assertNull(w.onLocation(32.0122, 34.8, 60.0, null))           // standing still: nothing
+    }
+
+    @Test fun aShortStretchOfAnotherLimitIsNotSaid() {
+        // Database check 2026-12-08: a 10 m link of 50 between two 40 roads (heard over about 50 m, since a road
+        // within 20 m with a higher limit wins) says nothing.
+        val roads = Roads.parse("# test\n40 1 3200000 3480000 1000 0\n50 1 3201000 3480000 9 0\n40 1 3201009 3480000 1000 0\n")
+        val w = LimitWatcher().apply { this.roads = roads }
+        val said = mutableListOf<String>()
+        var lat = 32.0010
+        while (lat < 32.0190) { w.onLocation(lat, 34.8, 50.0, 0.0)?.let { said += it.text }; lat += 0.0001 }
+        assertEquals(listOf("מהירות מותרת 40."), said)
     }
 
     @Test fun limitIsSaidBeforeTheChangeSoItsMiddleIsHeardThere() {

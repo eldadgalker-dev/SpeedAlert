@@ -63,6 +63,9 @@ class UpdateNotice {
     companion object {
         const val TEXT = "יש לעדכן גרסה."
         const val KEY = "update"
+        /** Said at the start of every drive (user request 2026-12-08). */
+        const val ACTIVE_TEXT = "התרעת מהירות פעילה."
+        const val ACTIVE_KEY = "active"
         const val PAUSE_MS = 10 * 60_000L
         const val WINDOW_MS = 2 * 60_000L
     }

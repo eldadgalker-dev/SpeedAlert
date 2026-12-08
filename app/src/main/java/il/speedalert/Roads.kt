@@ -150,13 +150,18 @@ object Ahead {
      * under the car when there is no timing, no speed or no road there (a curve: straight ahead is off the road).
      */
     fun match(r: RoadLookup, timing: SpeechTiming?, lat: Double, lon: Double, speedKmh: Double, heading: Double,
-              sample: String, beeps: Int, extraMs: Long = 0): Roads.Match? {
+              sample: String, beeps: Int, extraMs: Long = 0, extraM: Double = 0.0, fallback: Boolean = true): Roads.Match? {
         val here = r.at(lat, lon, heading)
-        val t = timing ?: return here
-        val metres = speedKmh / 3.6 * (t.until(sample.take(sample.length / 2), beeps) + extraMs) / 1000
+        val metres = metres(timing, speedKmh, sample, beeps, extraMs) + extraM
         if (metres < MIN_M) return here
         val (la, lo) = point(lat, lon, heading, metres)
-        return r.at(la, lo, heading) ?: here
+        return r.at(la, lo, heading) ?: if (fallback) here else null
+    }
+
+    /** How far ahead the middle of [sample] is heard; 0 without timing. */
+    fun metres(timing: SpeechTiming?, speedKmh: Double, sample: String, beeps: Int, extraMs: Long = 0): Double {
+        val t = timing ?: return 0.0
+        return speedKmh / 3.6 * (t.until(sample.take(sample.length / 2), beeps) + extraMs) / 1000
     }
 
     const val MIN_M = 10.0
@@ -192,17 +197,18 @@ class SpeedingWatcher(@Volatile var penalties: Penalties) {
             val over = shown - limit
             if (over <= 0) {
                 owed = false; streak = 0
-                return Alert(if (found != null) "${CameraWatcher.OK} מותרת $limit." else CameraWatcher.OK, repeat = false, key = KEY)
+                return if (found != null) Alert("${CameraWatcher.OK} מותרת $limit.", repeat = false, key = KEY, limit = limit)
+                    else Alert(CameraWatcher.OK, repeat = false, key = KEY)
             }
             if (found == null) return Alert("חריגת מהירות. מהירות נוכחית $shown.", repeat = true, key = KEY)
-            return Alert(full(shown, found), repeat = true, key = KEY)
+            return Alert(full(shown, found), repeat = true, key = KEY, limit = found.limit)
         }
         val m = found ?: run { streak = 0; return null }
         if (shown - m.limit < OVER_KMH) { streak = 0; return null }
         if (++streak < CONFIRM) return null
         owed = true
         limit = m.limit
-        return Alert(full(shown, m), repeat = true, key = KEY)
+        return Alert(full(shown, m), repeat = true, key = KEY, limit = m.limit)
     }
 
     private fun full(shown: Int, m: Roads.Match) =
@@ -230,17 +236,33 @@ class LimitWatcher {
     private var said = 0
     private var candidate = 0
     private var count = 0
+    private var candLat = 0.0
+    private var candLon = 0.0
 
     fun onLocation(lat: Double, lon: Double, speedKmh: Double, heading: Double?): Alert? {
         val r = roads ?: return null
         if (heading == null) return null
-        val m = Ahead.match(r, timing, lat, lon, speedKmh, heading, "${PREFIX}90.", BEEPS, CONFIRM_MS) ?: return null
+        // Database check 2026-12-08 (four limits in a row on the ramp to road 20 by Azrieli Rishonim): a fix
+        // whose point ahead is off the road (a sharp turn) says nothing, instead of the highest limit beside
+        // the car; and a new limit must hold for [HOLD_M] of travel, so a short link or a parallel road at
+        // a merge is not announced. The point is taken [HOLD_M] further ahead, so the hold does not delay it.
+        val m = Ahead.match(r, timing, lat, lon, speedKmh, heading, "${PREFIX}90.", BEEPS, CONFIRM_MS,
+            extraM = HOLD_M, fallback = false) ?: return null
         if (m.limit == said) { count = 0; return null }
-        if (m.limit != candidate) { candidate = m.limit; count = 0 }
-        if (++count < CONFIRM) return null
+        if (m.limit != candidate) { candidate = m.limit; count = 0; candLat = lat; candLon = lon }
+        if (++count < CONFIRM || Geo.distance(candLat, candLon, lat, lon) < HOLD_M) return null
         said = m.limit; count = 0
-        return Alert("$PREFIX${m.limit}.", repeat = false, key = KEY)
+        return Alert("$PREFIX${m.limit}.", repeat = false, key = KEY, limit = m.limit)
     }
+
+    /**
+     * Another sentence has just said the limit ("מהירות תקינה. מותרת 50.", or a speeding alert): it is
+     * not said again by itself right after (user request 2026-12-08).
+     */
+    fun heard(limit: Int) { said = limit; candidate = 0; count = 0 }
+
+    /** How far ahead the limit is judged at [speedKmh], for the log. */
+    fun aheadM(speedKmh: Double) = Ahead.metres(timing, speedKmh, "${PREFIX}90.", BEEPS, CONFIRM_MS) + HOLD_M
 
     companion object {
         const val PREFIX = "מהירות מותרת "
@@ -250,5 +272,7 @@ class LimitWatcher {
         const val BEEPS = 1
         /** The confirming fix comes up to about 2 s later (GPS every 2 s away from cameras). */
         const val CONFIRM_MS = 2000L
+        /** A new limit holds this far before it is said (database check 2026-12-08). */
+        const val HOLD_M = 60.0
     }
 }
