@@ -8,7 +8,7 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
 - Foreground service follows GPS: once per second within 1.5 km of a camera or while alerting, every 2 s otherwise. After 3 minutes below
   15 km/h with no alert, location stops and the significant-motion sensor (hardware trigger) wakes
   full GPS when the phone moves; a wake without driving goes back to saving after 90 s. Without that
-  sensor: a balanced (network) fix every 15 s, back to full GPS after about 80 m.
+  sensor: a balanced (network) fix every 15 s, back to full GPS only after the position moved about 80 m and more than both accuracies.
 - Activity Recognition (Play services, IN_VEHICLE transitions): entering a vehicle wakes full GPS at
   once; leaving it while stopped goes to saving without the 3-minute wait.
 - Main screen: battery (estimate from the app's CPU and GPS time) and CPU of this app only, over the
@@ -67,7 +67,10 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
   A limit already said by another sentence ("מהירות תקינה. מותרת 50.", a speeding alert) is not
   said again by itself. Every limit said is logged with the exact time and place
   (filesDir/logs/limit-log.csv: time to the millisecond, lat/lon, accuracy, speed, heading, metres ahead).
-- "התרעת מהירות פעילה" is said at the start of every drive (first fix at driving speed after 10 minutes without one).
+- "התרעת מהירות פעילה" is said at the start of every drive, 10 minutes or more after the last one. A drive starts on a real
+  change of position, not on the motion sensor or one fast fix (a quick movement of the phone): an accurate fix (40 m or
+  better) at 15 km/h or more, at least 100 m (and more than both accuracies) from an accurate fix of the last 90 s, at an
+  average of 15 km/h or more between them (`DriveStart.kt`). A motion wake without such a drive goes back to saving after 90 s.
 - With a car hands-free (Bluetooth) connected, sentences and beeps play on the phone's own speaker only;
   the car's audio is not ducked and its volume is not touched (Android 9 and later).
 - The "יומנים" button opens a screen with every log: speed-limit messages, usage, speed signs.

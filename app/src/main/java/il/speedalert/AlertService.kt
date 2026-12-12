@@ -114,6 +114,7 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     private var focus: AudioFocusRequest? = null
     private val fused by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var lastDriving = 0L                    // last fix at driving speed
+    private val drive = DriveStart()                // a drive starts on a real change of position (2026-12-12)
     private var savingFrom: Location? = null        // first fix in power-saving mode (no motion sensor)
     private var lastFix: Location? = null           // for the speed of a fix that has none
     private val checking = java.util.concurrent.atomic.AtomicBoolean(false)   // one data check at a time
@@ -309,9 +310,12 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
             prev != null && dt in 500..10_000 -> prev.distanceTo(loc) / dt * 3600.0
             else -> 0.0
         }
-        if (powerSaving(loc, speedKmh)) return
+        // A drive starts only when the position really changed, not on a quick movement of the phone (user request 2026-12-12).
+        val driving = drive.onFix(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy.toDouble() else -1.0,
+            speedKmh, System.currentTimeMillis())
+        if (powerSaving(loc, speedKmh, driving)) return
         // A newer version is said at the start of every drive (user request 2026-11-20); the start asks for it at once.
-        val update = updateNotice.onFix(speedKmh >= DRIVING_KMH, System.currentTimeMillis(), AppUpdate.available != null)
+        val update = updateNotice.onFix(driving, System.currentTimeMillis(), AppUpdate.available != null)
         // "התרעת מהירות פעילה" at the start of every drive (user request 2026-12-08), before the version notice.
         if (updateNotice.started) once.addLast(Alert(UpdateNotice.ACTIVE_TEXT, repeat = false, key = UpdateNotice.ACTIVE_KEY))
         update?.let { once.addLast(it) }
@@ -539,20 +543,22 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
      * [DRIVING_KMH] with no alert due, location is switched off and the phone's significant-motion
      * sensor (a low-power hardware trigger, no app code runs while it waits) wakes the app when
      * the phone starts to move; full-accuracy GPS once a second then comes back at once, so the
-     * alerts work from the first fix above [DRIVING_KMH]. A wake that is not followed by driving
-     * (walking, a bump) goes back to saving after [WAKE_IDLE_MS]. Phones without the sensor
-     * fall back to a balanced (network) fix every [SAVING_INTERVAL_MS] and wake after [WAKE_M].
-     * Returns true while saving.
+     * alerts work from the first fix above [DRIVING_KMH]. A wake that is not followed by a drive
+     * confirmed by [DriveStart] (walking, a bump, a quick movement of the phone) goes back to saving
+     * after [WAKE_IDLE_MS]. Phones without the sensor fall back to a balanced (network) fix every
+     * [SAVING_INTERVAL_MS] and wake only when the position moved more than [WAKE_M] and both
+     * accuracies (2026-12-12: no longer on the speed of one fix). Returns true while saving.
      */
-    private fun powerSaving(loc: Location, speedKmh: Double): Boolean {
+    private fun powerSaving(loc: Location, speedKmh: Double, driving: Boolean): Boolean {
         val now = System.currentTimeMillis()
         if (saving) {
             val from = savingFrom ?: run { savingFrom = loc; return true }
-            if (speedKmh < DRIVING_KMH && from.distanceTo(loc) <= WAKE_M) return true
+            if (from.distanceTo(loc) <= maxOf(WAKE_M, from.accuracy + loc.accuracy)) return true
             wake()
             return false
         }
-        if (speedKmh >= DRIVING_KMH || lastDriving == 0L) { lastDriving = now; wokeByMotion = false }
+        if (speedKmh >= DRIVING_KMH || lastDriving == 0L) lastDriving = now
+        if (driving) wokeByMotion = false
         val idle = if (wokeByMotion) WAKE_IDLE_MS else IDLE_AFTER_MS
         if (now - lastDriving > idle && once.isEmpty() && !(ttsReady && tts.isSpeaking)) {
             enterSaving()
