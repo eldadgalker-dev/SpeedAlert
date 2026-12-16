@@ -1,0 +1,227 @@
+<!doctype html>
+<!-- Copyright (c) 1986-2026 Eldad Galker, eldad@galker.com, https://www.galker.com/software/ -->
+<!-- SpeedAlert iPhone feasibility probe (docs/IOS_PWA_PLAN.md section 3). Stores nothing, sends nothing. -->
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SpeedAlert בדיקה">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<title>SpeedAlert - בדיקת אייפון</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #000; color: #eee; font-family: Heebo, Assistant, "Noto Sans Hebrew", Arial, sans-serif;
+         line-height: 1.7; letter-spacing: normal; padding: max(12px, env(safe-area-inset-top)) 12px 48px; }
+  h1 { font-size: 1.4rem; margin: 0 0 8px; }
+  section { border: 1px solid #333; border-radius: 10px; padding: 10px 12px; margin: 12px 0; }
+  h2 { font-size: 1.1rem; margin: 0 0 6px; }
+  button { font: inherit; font-size: 1rem; padding: 10px 14px; margin: 4px 0 4px 6px; border-radius: 8px;
+           border: 1px solid #555; background: #1e1e1e; color: #fff; }
+  button.ok { background: #1b5e20; } button.no { background: #7f0000; }
+  .out { white-space: pre-wrap; font-size: .9rem; color: #bbb; }
+  .bad { color: #ef5350; } .good { color: #81c784; }
+  textarea { width: 100%; height: 12rem; background: #111; color: #ddd; border: 1px solid #333; font-size: .8rem; }
+  bdi { unicode-bidi: isolate; }
+</style>
+</head>
+<body>
+<h1>בדיקת היתכנות לאייפון</h1>
+<p class="out">הדף לא שומר ולא שולח דבר. בסוף, העתק את הדוח שבתחתית והדבק אותו בצ'אט.</p>
+
+<section>
+  <h2>0. סביבה</h2>
+  <div id="env" class="out"></div>
+</section>
+
+<section>
+  <h2>1. קול עברי</h2>
+  <div id="voices" class="out">טוען קולות...</div>
+  <button id="speak">השמע משפט בדיקה</button>
+  <div id="speakOut" class="out"></div>
+  <div>שמעת עברית ברורה?
+    <button class="ok" data-q="heard_hebrew" data-v="yes">כן</button>
+    <button class="no" data-q="heard_hebrew" data-v="no">לא</button></div>
+</section>
+
+<section>
+  <h2>2. מתג השקט</h2>
+  <p class="out">העבר את מתג הצד (או כפתור הפעולה) למצב שקט, ואז:</p>
+  <button id="speakSilent">השמע ישירות</button>
+  <div>נשמע?
+    <button class="ok" data-q="silent_direct" data-v="yes">כן</button>
+    <button class="no" data-q="silent_direct" data-v="no">לא</button></div>
+  <button id="speakUnlock">השמע אחרי שמע שקט ברקע</button>
+  <div>נשמע?
+    <button class="ok" data-q="silent_unlock" data-v="yes">כן</button>
+    <button class="no" data-q="silent_unlock" data-v="no">לא</button></div>
+  <button id="beep">צפצוף (Web Audio)</button>
+  <div>נשמע במצב שקט?
+    <button class="ok" data-q="silent_beep" data-v="yes">כן</button>
+    <button class="no" data-q="silent_beep" data-v="no">לא</button></div>
+  <div id="silentOut" class="out"></div>
+</section>
+
+<section>
+  <h2>3. מסך דולק</h2>
+  <p class="out">הבדיקה החשובה היא מתוך האייקון במסך הבית. השאר את הטלפון 5 דקות בלי לגעת.</p>
+  <button id="wake">בקש מסך דולק</button>
+  <div id="wakeOut" class="out"></div>
+  <div>המסך נשאר דולק 5 דקות?
+    <button class="ok" data-q="screen_stayed_on" data-v="yes">כן</button>
+    <button class="no" data-q="screen_stayed_on" data-v="no">לא</button></div>
+</section>
+
+<section>
+  <h2>4. מיקום</h2>
+  <button id="geo">התחל מעקב מיקום</button>
+  <button id="geoStop">עצור</button>
+  <div id="geoOut" class="out"></div>
+</section>
+
+<section>
+  <h2>דוח</h2>
+  <button id="copy">העתק דוח</button>
+  <textarea id="report" readonly dir="ltr"></textarea>
+</section>
+
+<script>
+"use strict";
+const R = { probe: "speedalert-ios-probe 1.0", answers: {} };
+const $ = id => document.getElementById(id);
+const SENTENCE = "מצלמה רגילה בעוד 300 מטר. מהירות נוכחית 92. מותרת 90. מהירות תקינה.";
+
+function report() { $("report").value = JSON.stringify(R, null, 1); }
+function log(el, text, cls) { const d = document.createElement("div"); d.textContent = text; if (cls) d.className = cls; $(el).appendChild(d); }
+
+// 0. environment
+R.env = {
+  ua: navigator.userAgent,
+  standalone: navigator.standalone === true || matchMedia("(display-mode: standalone)").matches,
+  secure: isSecureContext,
+  speech: "speechSynthesis" in window,
+  wakeLock: "wakeLock" in navigator,
+  geolocation: "geolocation" in navigator,
+};
+$("env").textContent = Object.entries(R.env).map(([k, v]) => k + ": " + v).join("\n");
+
+// 1. voices
+let heVoice = null;
+function loadVoices() {
+  if (!R.env.speech) { $("voices").textContent = "speechSynthesis לא קיים"; return; }
+  const vs = speechSynthesis.getVoices();
+  R.voices = vs.map(v => v.lang + " | " + v.name + (v.localService ? "" : " (net)"));
+  const he = vs.filter(v => /^he|^iw/i.test(v.lang));
+  R.hebrewVoices = he.map(v => v.lang + " | " + v.name);
+  heVoice = he[0] || null;
+  $("voices").textContent = "קולות: " + vs.length + "\nעבריים: " + (he.length ? R.hebrewVoices.join(", ") : "אין");
+  $("voices").className = "out " + (he.length ? "good" : "bad");
+  report();
+}
+if (R.env.speech) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; setTimeout(loadVoices, 1500); }
+
+function speak(tag, outEl) {
+  if (!R.env.speech) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(SENTENCE);
+  u.lang = "he-IL"; if (heVoice) u.voice = heVoice;
+  const t0 = performance.now(); let tStart = 0;
+  u.onstart = () => { tStart = performance.now(); };
+  u.onend = () => {
+    const r = { lagMs: Math.round(tStart - t0), talkMs: Math.round(performance.now() - tStart), voice: heVoice ? heVoice.name : "default" };
+    R[tag] = r; log(outEl, tag + ": " + JSON.stringify(r)); report();
+  };
+  u.onerror = e => { R[tag] = { error: e.error }; log(outEl, tag + " error: " + e.error, "bad"); report(); };
+  speechSynthesis.speak(u);
+}
+$("speak").onclick = () => speak("speech", "speakOut");
+$("speakSilent").onclick = () => speak("speechSilentDirect", "silentOut");
+
+// 2. silent switch: a looping silent <audio> first (known workaround), then speech
+let silentAudio = null;
+function silentWavUrl() {
+  const rate = 8000, n = rate / 2, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+$("speakUnlock").onclick = async () => {
+  try {
+    if (!silentAudio) { silentAudio = new Audio(silentWavUrl()); silentAudio.loop = true; }
+    await silentAudio.play();
+    R.silentAudioPlaying = true;
+  } catch (e) { R.silentAudioPlaying = "error: " + e.name; log("silentOut", "audio: " + e.name, "bad"); }
+  setTimeout(() => speak("speechSilentUnlock", "silentOut"), 300);
+};
+let ctx = null;
+$("beep").onclick = () => {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume();
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.value = 880; g.gain.value = 0.3; o.connect(g); g.connect(ctx.destination);
+  o.start(); o.stop(ctx.currentTime + 0.25);
+};
+
+// 3. wake lock, re-requested when the page comes back (WebKit bug 255363)
+let lock = null, lockT0 = 0, wanted = false;
+async function requestLock(why) {
+  if (!R.env.wakeLock) { log("wakeOut", "wakeLock לא קיים", "bad"); R.wakeLock = "missing"; report(); return; }
+  try {
+    lock = await navigator.wakeLock.request("screen"); lockT0 = Date.now();
+    log("wakeOut", why + ": התקבל", "good");
+    (R.wakeEvents = R.wakeEvents || []).push(why + ": granted");
+    lock.addEventListener("release", () => {
+      const s = Math.round((Date.now() - lockT0) / 1000);
+      log("wakeOut", "שוחרר אחרי " + s + " שניות");
+      R.wakeEvents.push("released after " + s + " s");
+      report();
+    });
+  } catch (e) { log("wakeOut", why + ": " + e.name + " " + e.message, "bad"); (R.wakeEvents = R.wakeEvents || []).push(why + ": " + e.name); }
+  report();
+}
+$("wake").onclick = () => { wanted = true; requestLock("click"); };
+document.addEventListener("visibilitychange", () => { if (wanted && document.visibilityState === "visible") requestLock("visible-again"); });
+
+// 4. geolocation: rate, accuracy, speed and heading presence
+let watchId = null, g = null;
+$("geo").onclick = () => {
+  if (!R.env.geolocation || watchId !== null) return;
+  g = { fixes: 0, first: 0, last: 0, accMin: 1e9, accMax: 0, withSpeed: 0, withHeading: 0, errors: [] };
+  R.geo = g;
+  watchId = navigator.geolocation.watchPosition(p => {
+    const now = Date.now(), c = p.coords;
+    g.fixes++; if (!g.first) g.first = now; g.last = now;
+    g.accMin = Math.min(g.accMin, Math.round(c.accuracy)); g.accMax = Math.max(g.accMax, Math.round(c.accuracy));
+    if (c.speed !== null && !isNaN(c.speed)) g.withSpeed++;
+    if (c.heading !== null && !isNaN(c.heading)) g.withHeading++;
+    g.avgIntervalMs = g.fixes > 1 ? Math.round((g.last - g.first) / (g.fixes - 1)) : null;
+    g.lastSpeedKmh = c.speed === null ? null : Math.round(c.speed * 3.6);
+    g.lastHeading = c.heading === null ? null : Math.round(c.heading);
+    $("geoOut").textContent = "עדכונים: " + g.fixes + "\nמרווח ממוצע: " + g.avgIntervalMs + " ms\nדיוק: " + g.accMin + "-" + g.accMax +
+      " מ'\nעם מהירות: " + g.withSpeed + ", עם כיוון: " + g.withHeading + "\nמהירות: " + g.lastSpeedKmh + " קמ\"ש, כיוון: " + g.lastHeading;
+    report();
+  }, e => { g.errors.push(e.code + " " + e.message); log("geoOut", "שגיאה: " + e.message, "bad"); report(); },
+  { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+};
+$("geoStop").onclick = () => { if (watchId !== null) navigator.geolocation.clearWatch(watchId); watchId = null; };
+
+// answers and report
+document.querySelectorAll("button[data-q]").forEach(b => b.onclick = () => {
+  R.answers[b.dataset.q] = b.dataset.v;
+  document.querySelectorAll('button[data-q="' + b.dataset.q + '"]').forEach(x => x.style.outline = x === b ? "3px solid #fff" : "");
+  report();
+});
+$("copy").onclick = async () => {
+  report();
+  try { await navigator.clipboard.writeText($("report").value); $("copy").textContent = "הועתק"; }
+  catch { $("report").select(); document.execCommand("copy"); $("copy").textContent = "הועתק (ידנית)"; }
+};
+report();
+</script>
+</body>
+</html>
