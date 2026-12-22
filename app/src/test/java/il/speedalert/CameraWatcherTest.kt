@@ -80,13 +80,99 @@ class CameraWatcherTest {
         assertEquals("מצלמה רגילה בעוד 480 מטר. מהירות נוכחית 85. מותרת 90. מהירות תקינה.", alerts[0].text)
     }
 
-    @Test fun keepsAlertingWhenStoppedNearTheCamera() {
+    /** The time of a car that left 32.0 at [kmh], for the limit messages. */
+    private fun ms(lat: Double, kmh: Double) = ((lat - 32.0) * 111_195 / (kmh / 3.6) * 1000).toLong()
+
+    /** Drives at [kmh] with a voice that takes the time of [SpeechTiming]; returns what was spoken. */
+    private fun spokenOnTheWay(w: CameraWatcher, kmh: (Double) -> Double): List<String> {
+        val t = SpeechTiming().also { w.timing = it }
+        val said = mutableListOf<String>()
+        var lat = 32.0; var now = 0L; var busy = 0L
+        while (lat < 32.0060 && now < 3_600_000) {
+            val v = kmh(lat)
+            val a = w.onLocation(lat, 34.8, v, if (v >= 10) 0.0 else null)
+            if (a != null && a.repeat && now >= busy) { said += a.text; w.spoken(a.key); busy = now + t.until(a.text, 1).toLong() }
+            lat += v / 3.6 / 111_195; now += 1000
+        }
+        return said
+    }
+
+    @Test fun slowCarHearsNoMoreThanACarAtTheLimit() {
+        // User request 2026-12-22: at 15 km/h no more alerts up to the camera than at the limit.
+        val atLimit = spokenOnTheWay(watcher(cam)) { 90.0 }.size
+        assertTrue("$atLimit", atLimit in 2..4)
+        for (v in listOf(15.0, 30.0, 60.0)) {
+            val n = spokenOnTheWay(watcher(cam)) { v }.size
+            assertTrue("$v: $n, at the limit $atLimit", n in 1..atLimit)
+        }
+    }
+
+    @Test fun silentWhileStandingNearTheCamera() {
+        // User request 2026-12-22 (before it, the alert went on at a red light).
         val w = watcher(cam)
         drive(w, 32.0000, 32.0030, 60.0)
-        // Stopped at a light: no heading, speed 0, GPS jitter of a few metres both ways.
-        for (jitter in listOf(0.0, 0.00004, -0.00003, 0.00005)) {
-            assertTrue(w.onLocation(32.0030 + jitter, 34.8, 0.0, null)!!.text.contains("מהירות נוכחית 0."))
+        w.spoken(w.approaching)
+        for (i in 0 until 60) {
+            assertNull(w.onLocation(32.0030 + listOf(0.0, 0.00004, -0.00003, 0.00005)[i % 4], 34.8, 0.0, null))
+            assertEquals(CameraWatcher.KEY + cam.id, w.approaching)      // still ahead: speed messages stay silent
         }
+        assertTrue(drive(w, 32.0031, 32.0049, 60.0).isNotEmpty())        // drives on: heard again before the camera
+    }
+
+    @Test fun goingOverTheLimitIsToldAtOnceButOnce() {
+        val w = watcher(cam)
+        drive(w, 32.0000, 32.0010, 80.0); w.spoken(w.approaching)
+        assertNull(w.onLocation(32.0011, 34.8, 80.0, 0.0))
+        assertNotNull(w.onLocation(32.0012, 34.8, 100.0, 0.0)); w.spoken(w.approaching)
+        assertNull(w.onLocation(32.0013, 34.8, 85.0, 0.0))
+        assertNull(w.onLocation(32.0014, 34.8, 100.0, 0.0))
+    }
+
+    @Test fun onlyCamerasOfOurDirectionOfTravel() {
+        // User request 2026-12-22: not the opposite carriageway, not the road under the bridge.
+        fun n(c: Camera) = drive(watcher(c), 32.0000, 32.0045, 80.0).size
+        val red = cam.copy(kind = Camera.Kind.RED_LIGHT)
+        for (c in listOf(cam, red)) {
+            assertEquals(0, n(c.copy(direction = 180.0)))
+            assertEquals(0, n(c.copy(approaches = listOf(180.0))))
+            assertEquals(0, n(c.copy(approaches = listOf(90.0, 270.0))))
+            assertTrue(n(c.copy(approaches = listOf(350.0, 170.0))) > 0)
+            assertTrue(n(c.copy(direction = 180.0, approaches = listOf(5.0))) > 0)   // the roads count, not the OSM tag
+            assertTrue(n(c) > 0)                                                  // unknown: announced
+        }
+    }
+
+    @Test fun parallelRoadDoesNotCountWhenWeAreOnAnother() {
+        // Log 2026-12-22: 3 m from the 70 road, 20 m from the 100 road beside it. 1 m = 1.06 units of longitude.
+        fun at(near: Int, far: Int, other: Int = 100) = Roads.parse(
+            "# test\n70 0 3200000 ${3480000 + near} 1000 0\n$other 0 3200000 ${3480000 - far} 1000 0\n").at(32.005, 34.8, 0.0)?.limit
+        assertEquals(70, at(3, 19))
+        assertEquals(100, at(3, 12))    // outer lane of a wide highway beside a service road
+        assertEquals(100, at(9, 19))    // on neither: the higher one, as before
+        assertEquals(70, at(3, 19, 0))   // nor does one beside us with an unknown limit
+        assertNull(at(3, 12, 0))
+    }
+
+    @Test fun limitsCloseTogetherAreNotSaidOneAfterTheOther() {
+        // Log 2026-12-22: 70, 100, 70 within 14 s. A 200 m stretch of 100 at 60 km/h (12 s), then 70 again.
+        fun said(text: String, kmh: Double): List<Pair<Long, String>> {
+            val w = LimitWatcher().apply { roads = Roads.parse(text) }
+            val out = mutableListOf<Pair<Long, String>>()
+            var lat = 32.0010
+            while (lat < 32.0190) {
+                val now = ms(lat, kmh)
+                w.onLocation(lat, 34.8, kmh, 0.0, now)?.let { out += now to it.text.removePrefix(LimitWatcher.PREFIX) }
+                lat += kmh / 3.6 / 111_195
+            }
+            return out
+        }
+        val short = "# test\n70 1 3200000 3480000 1000 0\n100 0 3201000 3480000 70 0\n70 1 3201070 3480000 1000 0\n"
+        assertEquals(listOf("70."), said(short, 80.0).map { it.second })
+        // Three real changes: every pair at least the gap apart, the last limit is said.
+        val steps = "# test\n50 1 3200000 3480000 700 0\n70 1 3200700 3480000 250 0\n90 0 3200950 3480000 1000 0\n"
+        val s = said(steps, 80.0)
+        assertEquals("90.", s.last().second)
+        assertTrue("$s", s.zipWithNext().all { (a, b) -> b.first - a.first >= LimitWatcher.GAP_MS })
     }
 
     @Test fun silentAfterPassingEvenWithHeadingJitter() {
@@ -201,8 +287,8 @@ class CameraWatcherTest {
         // User request 2026-12-08: after "מהירות תקינה. מותרת 50." no "מהירות מותרת 50." right after.
         val roads = Roads.parse("# test\n50 1 3200000 3480000 1000 0\n")
         val w = LimitWatcher().apply { this.roads = roads }
-        w.heard(50)
-        repeat(5) { assertNull(w.onLocation(32.002, 34.8, 50.0, 0.0)) }
+        w.heard(50, 0)
+        repeat(5) { assertNull(w.onLocation(32.002, 34.8, 50.0, 0.0, 20_000L + it * 1000)) }
         val s = SpeedingWatcher(penalties).apply { this.roads = roads }
         repeat(2) { s.onLocation(32.002, 34.8, 85.0, 0.0) }
         assertEquals(50, s.onLocation(32.002, 34.8, 85.0, 0.0)!!.limit)   // the alert carries the limit it says
@@ -222,13 +308,13 @@ class CameraWatcherTest {
         val said = mutableListOf<Pair<Double, String>>()
         var lat = 32.0010
         while (lat < 32.0200) {                                       // a fix every 11 m
-            w.onLocation(lat, 34.8, 60.0, 0.0)?.let { assertTrue(!it.repeat); said += lat to it.text }
+            w.onLocation(lat, 34.8, 60.0, 0.0, ms(lat, 60.0))?.let { assertTrue(!it.repeat); said += lat to it.text }
             lat += 0.0001
         }
         assertEquals(listOf("מהירות מותרת 50.", "מהירות מותרת 90."), said.map { it.second })
         assertTrue(said[1].first < 32.0100)                           // said before the change, not after
-        assertNull(w.onLocation(32.0122, 34.9, 60.0, 0.0))            // no road: keeps the last limit
-        assertNull(w.onLocation(32.0122, 34.8, 60.0, null))           // standing still: nothing
+        assertNull(w.onLocation(32.0122, 34.9, 60.0, 0.0, 999_000))            // no road: keeps the last limit
+        assertNull(w.onLocation(32.0122, 34.8, 60.0, null, 999_000))           // standing still: nothing
     }
 
     @Test fun aShortStretchOfAnotherLimitIsNotSaid() {
@@ -238,7 +324,7 @@ class CameraWatcherTest {
         val w = LimitWatcher().apply { this.roads = roads }
         val said = mutableListOf<String>()
         var lat = 32.0010
-        while (lat < 32.0190) { w.onLocation(lat, 34.8, 50.0, 0.0)?.let { said += it.text }; lat += 0.0001 }
+        while (lat < 32.0190) { w.onLocation(lat, 34.8, 50.0, 0.0, ms(lat, 50.0))?.let { said += it.text }; lat += 0.0001 }
         assertEquals(listOf("מהירות מותרת 40."), said)
     }
 
@@ -250,7 +336,7 @@ class CameraWatcherTest {
         var said: Double? = null
         var lat = 32.0050
         while (lat < 32.0100 && said == null) {
-            if (w.onLocation(lat, 34.8, 100.0, 0.0)?.text == "מהירות מותרת 90.") said = lat
+            if (w.onLocation(lat, 34.8, 100.0, 0.0, ms(lat, 100.0))?.text == "מהירות מותרת 90.") said = lat
             lat += 0.0001
         }
         assertNotNull(said)

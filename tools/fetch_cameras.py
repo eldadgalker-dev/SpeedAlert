@@ -14,9 +14,16 @@ scarecrows, bus-lane, security and inactive sites are not. A mitsu site replaces
 within [SAME_M] of it (its limit and heading are checked by hand). When the map cannot be read
 the OSM list is used alone and the run says so.
 
+`approaches` (user request 2026-12-22: no alert for a camera of the opposite carriageway or of a
+road under a bridge): the travel headings a camera enforces, taken from the roads beside it; the
+app alerts only when driving along one of them. A mitsu heading is the direction of travel
+(checked 2026-12-22: 49 of 54 divided roads agree with the carriageway beside the camera); it is
+replaced by the road's own headings only when no road there runs along it. The `direction` tag of
+OSM is not used for this: mappers write both the way the camera faces and the way the cars go.
+
 Usage: python tools/fetch_cameras.py [--out data/cameras.json]
 """
-import argparse, json, math, sys, time, urllib.parse, urllib.request
+import argparse, json, math, os, sys, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date
 
@@ -29,12 +36,14 @@ QUERY = """[out:json][timeout:180][bbox:29.4,34.2,33.4,35.95];
 rel["type"="enforcement"]["enforcement"~"^(maxspeed|traffic_signals)$"]->.e;
 .e out body;
 node(r.e:"device")->.d;
+(node(r.e:"from"); node(r.e:"to"););
+out skel;
 node["highway"="speed_camera"]->.s;
 node["enforcement"~"^(traffic_signals|red_light_camera)$"]->.r;
 (.s; .r; .d;)->.c;
 .c out body;
-way(around.c:40)["highway"]["maxspeed"];
-out tags geom;"""
+way(around.c:40)["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"];
+out body geom;"""
 
 
 def fetch():
@@ -153,17 +162,147 @@ def seg_dist(lat, lon, a, b):
     return math.hypot(ax + t * dx, ay + t * dy)
 
 
+def angle_diff(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
+def bearing(a, b):
+    k = math.cos(math.radians(a["lat"]))
+    return math.degrees(math.atan2((b["lon"] - a["lon"]) * k, b["lat"] - a["lat"])) % 360
+
+
+def nearest_segment(lat, lon, geom):
+    """(metres, bearing) of the closest segment of a way."""
+    return min(((seg_dist(lat, lon, a, b), bearing(a, b)) for a, b in zip(geom, geom[1:]) if a != b),
+               default=(1e9, 0.0))
+
+
+def way_headings(way, brg):
+    """The directions cars drive on [way] where it points to [brg]."""
+    t = way["tags"]
+    one = t.get("oneway", "")
+    if one == "-1":
+        return [(brg + 180) % 360]
+    if one in ("yes", "true", "1") or t.get("highway") == "motorway" or t.get("junction") == "roundabout":
+        return [brg]
+    return [brg, (brg + 180) % 360]
+
+
+TWIN_M = 6  # a camera on the median: both carriageways are about as close
+
+
+def approaches(lat, lon, kind, ways):
+    """Travel headings of the traffic a camera watches, or None when no road is within 40 m.
+
+    A speed camera belongs to the road beside it (and to the other carriageway when it stands
+    between the two). A red-light camera belongs to its junction: every road that shares a node with
+    the nearest road at ground level. A road on a bridge above, or in a cutting below, shares none."""
+    near = []
+    for w in ways:
+        if len(w.get("geometry") or []) < 2:
+            continue
+        d, brg = nearest_segment(lat, lon, w["geometry"])
+        if d <= 40:
+            near.append((d, brg, w))
+    if not near:
+        return None
+    near.sort(key=lambda x: x[0])
+    if kind == "red_light":
+        # Lights stand on ordinary streets, not on a motorway or a bridge passing over them.
+        low = [x for x in near if x[2]["tags"].get("highway") != "motorway" and x[2]["tags"].get("bridge", "no") == "no"]
+        near = low or near
+        joined, nodes = [near[0]], set(near[0][2].get("nodes", []))
+        rest = near[1:]
+        while True:
+            more = [x for x in rest if nodes & set(x[2].get("nodes", []))]
+            if not more:
+                break
+            joined += more
+            rest = [x for x in rest if x not in more]
+            for x in more:
+                nodes |= set(x[2]["nodes"])
+        # The other carriageway of a divided road may join only farther away: same name or number, same level.
+        names = {x[2]["tags"].get(k) for x in joined for k in ("name", "ref")} - {None}
+        layers = {x[2]["tags"].get("layer", "0") for x in joined}
+        joined += [x for x in rest if x[2]["tags"].get("layer", "0") in layers
+                   and {x[2]["tags"].get("name"), x[2]["tags"].get("ref")} & names]
+        use = joined
+    else:
+        d0, b0, w0 = near[0]
+        level = w0["tags"].get("layer", "0")
+        use = [x for x in near if x[0] - d0 <= TWIN_M and x[2]["tags"].get("layer", "0") == level
+               and min(angle_diff(x[1], b0), 180 - angle_diff(x[1], b0)) <= 30]
+    out = []
+    for _, brg, w in use:
+        for h in way_headings(w, brg):
+            if all(angle_diff(h, o) > 15 for o in out):
+                out.append(round(h, 0) % 360)
+    return sorted(out)
+
+
+def tile_ways(lat, lon, root="data/roads"):
+    """Roads of the app's own tile around a point, as (geometry) lists; [] when there is no tile."""
+    p = os.path.join(root, f"{math.floor(lat / 0.1)}_{math.floor(lon / 0.1)}.txt")
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            v = [int(x) for x in line.split()]
+            if len(v) < 6:
+                continue
+            la, lo = v[2], v[3]
+            g = [{"lat": la / 1e5, "lon": lo / 1e5}]
+            for i in range(4, len(v) - 1, 2):
+                la += v[i]
+                lo += v[i + 1]
+                g.append({"lat": la / 1e5, "lon": lo / 1e5})
+            out.append(g)
+    return out
+
+
+def mitsu_approaches(cam, geoms):
+    """[heading], or the headings of the nearest road when no road within 40 m runs along it."""
+    if cam["direction"] is None and not geoms:
+        return None
+    near = sorted(x for x in (nearest_segment(cam["lat"], cam["lon"], g) for g in geoms if len(g) > 1) if x[0] <= 40)
+    h = cam["direction"]
+    if h is not None and (not near or any(min(angle_diff(b, h), 180 - angle_diff(b, h)) <= 45 for _, b in near)):
+        return [h]
+    if not near:
+        return None
+    b = round(near[0][1], 0) % 360
+    return sorted([b, (b + 180) % 360])
+
+
 URBAN_HW = {"residential", "living_street", "unclassified", "tertiary", "service"}
 
 
 def build(data):
-    nodes = list({e["id"]: e for e in data["elements"] if e["type"] == "node"}.values())
+    points = {}
+    for e in data["elements"]:   # a from/to point comes without tags; the camera's own record wins
+        if e["type"] == "node" and (e["id"] not in points or e.get("tags")):
+            points[e["id"]] = e
     rels = {}  # device node id -> enforcement relation tags
+    ends, devices = set(), set()
+    dirs = {}  # device node id -> travel headings of its relations (from -> to, or from -> device)
     for r in data["elements"]:
         if r["type"] == "relation":
             for m in r.get("members", []):
                 if m["type"] == "node" and m.get("role") == "device":
                     rels[m["ref"]] = r.get("tags", {})
+                    devices.add(m["ref"])
+            role = {k: [points[m["ref"]] for m in r.get("members", [])
+                        if m["type"] == "node" and m.get("role") == k and m["ref"] in points] for k in ("from", "to", "device")}
+            ends |= {n["id"] for n in role["from"] + role["to"]}
+            for dev in role["device"]:
+                for a in role["from"]:
+                    b = (role["to"] or [dev])[0]
+                    if flat_m(a, b) >= 10:
+                        dirs.setdefault(dev["id"], []).append(round(bearing(a, b), 0) % 360)
+    nodes = [n for n in points.values() if n["id"] in devices or n["id"] not in ends or n.get("tags", {}).get("highway") == "speed_camera"]
     ways = [e for e in data["elements"] if e["type"] == "way" and e.get("geometry")]
     out = []
     for n in nodes:
@@ -176,6 +315,8 @@ def build(data):
         limit, src, hw = parse_speed(t.get("maxspeed")), "camera", None
         best = None
         for w in ways:
+            if not w["tags"].get("maxspeed"):
+                continue
             g = w["geometry"]
             d = min(seg_dist(n["lat"], n["lon"], g[i], g[i + 1]) for i in range(len(g) - 1)) if len(g) > 1 else 1e9
             if d <= 40 and (best is None or d < best[0]):
@@ -194,7 +335,8 @@ def build(data):
         out.append({"id": n["id"], "lat": round(n["lat"], 6), "lon": round(n["lon"], 6),
                     "limit": limit, "limitSource": src, "direction": direction,
                     "urban": (limit is not None and limit <= 60) or hw in URBAN_HW,
-                    "kind": kind, "name": t.get("name") or t.get("ref")})
+                    "kind": kind, "name": t.get("name") or t.get("ref"),
+                    "approaches": sorted(set(dirs.get(n["id"], []))) or approaches(n["lat"], n["lon"], kind, ways)})
     return out
 
 
@@ -213,6 +355,8 @@ def main():
             mitsu = parse_mitsu(kml)
         except ET.ParseError as e:
             print(f"::warning::mitsu map is not KML ({e}); OSM cameras only")
+    for m in mitsu:
+        m["approaches"] = mitsu_approaches(m, tile_ways(m["lat"], m["lon"]))
     cams = merge(cams, mitsu)
     source = "OpenStreetMap contributors (ODbL), via Overpass API"
     if mitsu:
@@ -224,6 +368,7 @@ def main():
     known = sum(c["limit"] is not None for c in cams)
     red = sum(c["kind"] == "red_light" for c in cams)
     avg = sum(c["kind"] == "average" for c in cams)
+    print(f"approaches known for {sum(bool(c['approaches']) for c in cams)} of {len(cams)}")
     print(f"{len(cams)} cameras ({red} red-light, {avg} average), {known} with speed limit -> {a.out}; "
           f"OSM {osm_count}, mitsu {len(mitsu)}, OSM replaced by mitsu {osm_count + len(mitsu) - len(cams)}")
 

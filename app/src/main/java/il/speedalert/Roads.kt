@@ -27,14 +27,19 @@ class Roads private constructor(
      * The road under the car: of the roads within [MATCH_M] that run along [heading] (either way),
      * the one with the highest limit, since a ramp or service street beside a highway is closer
      * than the highway's centre line when driving in its outer lane (field report 2026-10-29,
-     * "50" in the middle of the Ayalon). Null when none, or when one of them has an unknown
+     * "50" in the middle of the Ayalon). But with a road within [ON_M], one more than [FAR_M] to the side does not
+     * count: that is the road next to ours (log 2026-12-22: 70, 100, 70 while driving 3 m from the
+     * centre of the 70 road and 20 m from the 100 one). Null when none, or when one of them has an unknown
      * limit (0): then the limit cannot be told.
      */
     override fun at(lat: Double, lon: Double, heading: Double): Match? {
         val k = cos(Math.toRadians(lat)) * 1.1132  // metres per 1e-5 degree of longitude
         val px = lon * 1e5; val py = lat * 1e5
         var best = -1; var bestD = MATCH_M
-        var unknown = false
+        var near = -1; var nearD = MATCH_M   // the same choice without the roads FAR_M or more to our side
+        var closest = MATCH_M
+        val east = kotlin.math.cos(Math.toRadians(heading)); val north = -kotlin.math.sin(Math.toRadians(heading))   // to our right
+        var unknown = false; var unknownNear = false
         val cx = cell(lon); val cy = cell(lat)
         for (dx in -1..1) for (dy in -1..1) {
             val segs = grid[key(cx + dx, cy + dy)] ?: continue
@@ -51,17 +56,24 @@ class Roads private constructor(
                 val diff = Geo.angleDiff(heading, bearing)
                 if (diff > ALONG_DEG && diff < 180 - ALONG_DEG) continue
                 val lim = limits[way[s]]
-                if (lim == 0) unknown = true
+                val beside = kotlin.math.abs((ax + t * ex) * east + (ay + t * ey) * north) >= FAR_M
+                if (lim == 0) { unknown = true; if (!beside) unknownNear = true }
                 if (best < 0 || lim > limits[way[best]] || (lim == limits[way[best]] && d < bestD)) { best = s; bestD = d }
+                if (!beside && (near < 0 || lim > limits[way[near]] || (lim == limits[way[near]] && d < nearD))) { near = s; nearD = d }
+                if (d < closest) closest = d
             }
         }
-        if (best < 0 || unknown) return null
+        val on = closest <= ON_M
+        if (best < 0 || (if (on) unknownNear else unknown)) return null
+        if (on && near >= 0) { best = near; bestD = nearD }
         val w = way[best]
         return Match(limits[w], urban[w], bestD)
     }
 
     companion object {
         const val MATCH_M = 20.0
+        const val ON_M = 5.0
+        const val FAR_M = 15.0
         const val ALONG_DEG = 30.0
         private const val CELL = 0.005  // degrees, about 500 m
 
@@ -229,6 +241,10 @@ class SpeedingWatcher(@Volatile var penalties: Penalties) {
  * middle of the sentence is heard ([Ahead]), so it is said as the new limit begins, not after.
  * A new limit is said after [CONFIRM] fixes agree, so a ramp or a crossing street beside the road
  * on a single fix says nothing; a stretch without a known limit keeps the last one said.
+ *
+ * Log check 2026-12-22 (110, 90, 110 within 13 s; 80 and 90 within 6 s, on most days at the same places):
+ * two limits are said at least [GAP_MS] apart, and a limit that ends within [SHORT_MS] of driving is
+ * not said. What is said after a wait is the limit valid then, so a limit that came and went is dropped.
  */
 class LimitWatcher {
     @Volatile var roads: RoadLookup? = null
@@ -239,7 +255,9 @@ class LimitWatcher {
     private var candLat = 0.0
     private var candLon = 0.0
 
-    fun onLocation(lat: Double, lon: Double, speedKmh: Double, heading: Double?): Alert? {
+    private var saidMs: Long? = null
+
+    fun onLocation(lat: Double, lon: Double, speedKmh: Double, heading: Double?, nowMs: Long): Alert? {
         val r = roads ?: return null
         if (heading == null) return null
         // Database check 2026-12-08 (four limits in a row on the ramp to road 20 by Azrieli Rishonim): a fix
@@ -251,7 +269,11 @@ class LimitWatcher {
         if (m.limit == said) { count = 0; return null }
         if (m.limit != candidate) { candidate = m.limit; count = 0; candLat = lat; candLon = lon }
         if (++count < CONFIRM || Geo.distance(candLat, candLon, lat, lon) < HOLD_M) return null
-        said = m.limit; count = 0
+        if (saidMs?.let { nowMs - it < GAP_MS } == true) return null
+        // Another limit further on: this one is short, the next one is said when the car gets there.
+        val (la, lo) = Ahead.point(lat, lon, heading, aheadM(speedKmh) + speedKmh / 3.6 * SHORT_MS / 1000)
+        if (said != 0 && r.at(la, lo, heading)?.let { it.limit != m.limit } == true) return null
+        said = m.limit; count = 0; saidMs = nowMs
         return Alert("$PREFIX${m.limit}.", repeat = false, key = KEY, limit = m.limit)
     }
 
@@ -259,7 +281,7 @@ class LimitWatcher {
      * Another sentence has just said the limit ("מהירות תקינה. מותרת 50.", or a speeding alert): it is
      * not said again by itself right after (user request 2026-12-08).
      */
-    fun heard(limit: Int) { said = limit; candidate = 0; count = 0 }
+    fun heard(limit: Int, nowMs: Long) { said = limit; candidate = 0; count = 0; saidMs = nowMs }
 
     /** How far ahead the limit is judged at [speedKmh], for the log. */
     fun aheadM(speedKmh: Double) = Ahead.metres(timing, speedKmh, "${PREFIX}90.", BEEPS, CONFIRM_MS) + HOLD_M
@@ -274,5 +296,7 @@ class LimitWatcher {
         const val CONFIRM_MS = 2000L
         /** A new limit holds this far before it is said (database check 2026-12-08). */
         const val HOLD_M = 60.0
+        const val GAP_MS = 12_000L
+        const val SHORT_MS = 5000L
     }
 }

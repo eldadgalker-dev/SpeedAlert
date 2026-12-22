@@ -6,8 +6,9 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
 ## What it does
 
 - Foreground service follows GPS: once per second within 1.5 km of a camera or while alerting, every 2 s otherwise. After 3 minutes below
-  15 km/h with no alert, location stops and the significant-motion sensor (hardware trigger) wakes
-  full GPS when the phone moves; a wake without driving goes back to saving after 90 s. Without that
+  15 km/h with no alert, location stops and the significant-motion sensor (hardware trigger)
+  starts a check of the accelerometer (`MotionGate.kt`): only motion in 5 of 7 seconds switches full GPS on, a single
+  movement of the phone does not; a wake without driving goes back to saving after 45 s. Without that
   sensor: a balanced (network) fix every 15 s, back to full GPS only after the position moved about 80 m and more than both accuracies.
 - Activity Recognition (Play services, IN_VEHICLE transitions): entering a vehicle wakes full GPS at
   once; leaving it while stopped goes to saving without the 3-minute wait.
@@ -44,9 +45,11 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
 - The speech engine is reconnected when driving starts after 30 minutes without speech, and once when a sentence
   fails, so that a first alert after days unused is not beeps without words (field report 2026-11-08).
 - The help page shows the last change and the last check of every data set, read from GitHub when it opens.
-- A camera counts only when it is ahead (within 35° of the heading) and not facing across the road.
-- Speed camera: from 500 m before it the alert repeats without a break, with the current
-  distance and speed, until the camera is passed (also while stopped near it):
+- A camera counts only when it is ahead (within 35° of the heading) and watches our direction of travel (within 50° of one of
+  its `approaches`): not one of the opposite carriageway, nor a red-light camera of a road under the bridge.
+- Speed camera: from 500 m before it the alert repeats, with the current distance and speed, until the
+  camera is passed. The repeats follow the distance, at the pace of a car driving at the limit, so a slow car hears no more of
+  them and a standing car none; going over the limit in between is told at once, one time:
   "מצלמה רגילה בעוד 480 מטר. מהירות נוכחית 120. מותרת 90. הוֹרֵד 30 קילומטר לשעה. קנס 750 שקלים ועוד 8 נקודות."
   The distance said is the one left when the number is heard (speed, fix age, beeps and speech time);
   near the camera the sentence shortens: first the fine and points drop, then the current speed.
@@ -63,7 +66,9 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
   A new limit is said only after it held for 60 m of travel, judged 60 m further ahead so it is not
   late, and a fix whose point ahead is off the road (a sharp turn) says nothing: a short link or a
   parallel road at a merge is not announced (database check 2026-12-08, ramp by Azrieli Rishonim).
-  It cuts any other message at once; "מהירות תקינה" cuts everything, a limit change included.
+  It is said only after "התרעת מהירות פעילה", at least 12 s after the previous limit, and not for a limit that ends within 5 s
+  of driving. It cuts a speeding message only and waits for the end of any other; "מהירות תקינה" cuts everything, a limit
+  change included, except "התרעת מהירות פעילה". A parallel road 15 m or more to the side does not count within 5 m of our own.
   A limit already said by another sentence ("מהירות תקינה. מותרת 50.", a speeding alert) is not
   said again by itself. Every limit said is logged with the exact time and place
   (filesDir/logs/limit-log.csv: time to the millisecond, lat/lon, accuracy, speed, heading, metres ahead).
@@ -115,7 +120,7 @@ red-light cameras, bus-lane enforcement and speeding in Israel.
 
 | File | Content | Source |
 |---|---|---|
-| `cameras.json` | Speed and red-light cameras: position, kind, speed limit, direction, urban flag | OpenStreetMap (ODbL) via Overpass, and the mitsu.co.il camera map (מיצו בדרכים; active speed, red-light-and-speed, rail-crossing and average-speed sites; replaces OSM cameras within 60 m); `tools/fetch_cameras.py` |
+| `cameras.json` | Speed and red-light cameras: position, kind, speed limit, direction, travel headings it watches (`approaches`), urban flag | OpenStreetMap (ODbL) via Overpass, and the mitsu.co.il camera map (מיצו בדרכים; active speed, red-light-and-speed, rail-crossing and average-speed sites; replaces OSM cameras within 60 m); `tools/fetch_cameras.py` |
 | `roads/` | `roads.txt` split into 0.1° tiles plus `index.txt` (name, sha256, bytes) by `tools/tile_roads.py`; the app keeps only the tiles around the car (none while idle), downloads the index on each data check and a changed tile only when the car comes near it | Built from `roads.txt` by the weekly workflow |
 | `roads.txt`, `roads.version` | Speed limit per road segment (not packed in the APK) (OSM `maxspeed`; untagged residential = 50, untagged primary/secondary/tertiary = 50 when both ends touch a street of 50 or less, other untagged main roads = 0, unknown, which blocks the match; a limit under 20 is unknown and one off the 10 km/h grid is rounded up; a short way (< 60 m) between two neighbours with one other limit takes theirs, and a short one-way ramp (< 80 m) takes the limit it leads into; the highest limit among parallel roads within 20 m wins; an untagged ramp is left out; `data/sign_overrides.json` holds limits read from signs the user photographed, applied from the sign onward), sha256 | OpenStreetMap via Overpass; `tools/fetch_roads.py`, weekly `.github/workflows/roads.yml` |
 | `buslanes.json` | `sections`: interurban bus-lane enforcement (both ends), manual; `lanes`: urban lanes with cameras, one way, with hours, weekly (Tuesday) by `tools/fetch_buslanes.py` | Ministry of Transport, gov.il/he/pages/citizen_cameras; data.gov.il dataset nataz_kayam (CC-BY) |

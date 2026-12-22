@@ -13,6 +13,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.TriggerEvent
 import android.hardware.TriggerEventListener
@@ -30,6 +32,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -123,7 +126,57 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     private val sensors by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
     private val motion: Sensor? by lazy { sensors.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION) }
     private val trigger = object : TriggerEventListener() {
-        override fun onTrigger(event: TriggerEvent?) { main.post { if (saving) wake() } }
+        override fun onTrigger(event: TriggerEvent?) { main.post { if (saving && motionSensor) checkMotion() } }
+    }
+    private val accelerometer: Sensor? by lazy { sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }
+    private var gate: MotionGate? = null            // the accelerometer is on, deciding whether the motion goes on
+    private val gateListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val on = gate?.add(e.timestamp / 1_000_000, e.values[0], e.values[1], e.values[2]) ?: return
+            endMotionCheck()
+            if (on) wake() else waitForMotion()
+        }
+        override fun onAccuracyChanged(s: Sensor?, accuracy: Int) {}
+    }
+    private val gateTimeout = Runnable { if (gate != null) { endMotionCheck(); if (saving) wake() } }
+    private val wakeTimeout = Runnable {
+        // No drive since the wake, also when no fix came at all (a garage): back to saving.
+        if (!saving && wokeByMotion && System.currentTimeMillis() - lastDriving >= WAKE_IDLE_MS && quiet()) enterSaving()
+    }
+    private val power by lazy { getSystemService(POWER_SERVICE) as PowerManager }
+    private val motionLock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "speedalert:motion").apply { setReferenceCounted(false) } }
+    /** Held while an alert plays: with the screen off the processor may sleep between the beeps and the sentence. */
+    private val voiceLock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "speedalert:voice").apply { setReferenceCounted(false) } }
+    private val release = Runnable { restoreVolume() }
+
+    /** Nothing waits to be said and nothing plays, the beeps and the gap before the sentence included. */
+    private fun quiet(): Boolean {
+        val now = System.currentTimeMillis()
+        return once.isEmpty() && now >= beepsUntil && now >= talkingUntil && !(ttsReady && tts.isSpeaking)
+    }
+
+    /** The motion sensor fired: a few seconds of the accelerometer decide, the GPS stays off (user request 2026-12-22). */
+    private fun checkMotion() {
+        if (gate != null) return
+        val a = accelerometer ?: return wake()
+        motionLock.acquire(GATE_TIMEOUT_MS + 1000)
+        gate = MotionGate()
+        if (!sensors.registerListener(gateListener, a, 50_000, main)) { endMotionCheck(); wake(); return }
+        main.postDelayed(gateTimeout, GATE_TIMEOUT_MS)   // a sensor that gives no samples must not cost a drive
+    }
+
+    private fun endMotionCheck() {
+        if (gate == null) return
+        gate = null
+        main.removeCallbacks(gateTimeout)
+        sensors.unregisterListener(gateListener)
+        if (motionLock.isHeld) motionLock.release()
+    }
+
+    /** One movement only: the motion sensor (which fires once) is armed again. */
+    private fun waitForMotion() {
+        val m = motion
+        if (m == null || !sensors.requestTriggerSensor(trigger, m)) wake()
     }
 
     private val callback = object : LocationCallback() {
@@ -191,7 +244,7 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     /** In a vehicle: GPS back at once. Left the vehicle: saving at once instead of after [IDLE_AFTER_MS]. */
     private fun vehicle(enter: Boolean) {
         if (enter) { if (saving) wake(); return }
-        if (!saving && speed < DRIVING_KMH && once.isEmpty() && !(ttsReady && tts.isSpeaking)) enterSaving()
+        if (!saving && speed < DRIVING_KMH && quiet()) enterSaving()
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -258,6 +311,8 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         main.removeCallbacks(logTick)
         main.removeCallbacks(versionCheck)
         main.removeCallbacksAndMessages(PASS); main.removeCallbacksAndMessages(VOICE)
+        main.removeCallbacks(wakeTimeout)
+        endMotionCheck()
         UsageLog.sample(this, gpsMs(), savingMs(), motionSensor, if (saving) "saving" else "active")
         UsageLog.event(this, "stop", gpsMs(), savingMs())
         if (recognition) runCatching { ActivityRecognition.getClient(this).removeActivityTransitionUpdates(activityIntent) }
@@ -337,51 +392,57 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
             HandlerCompat.postDelayed(main, { passSound() }, PASS, (ms - age).coerceAtLeast(0))
         }
         // A change of the limit is said first, the alerts of this fix follow (user request 2026-11-20).
-        val limitAlert = limits.onLocation(lat, lon, speedKmh, heading)
+        // Only in a confirmed drive, so "התרעת מהירות פעילה" is always the first message (user request 2026-12-22).
+        val limitAlert = if (drive.confirmed) limits.onLocation(lat, lon, speedKmh, heading, System.currentTimeMillis()) else null
         // Every limit change is logged with the exact time and place (user request 2026-12-08).
         limitAlert?.limit?.let { LimitLog.add(this, it, loc, speedKmh, heading, limits.aheadM(speedKmh)) }
         val alerts = listOfNotNull(limitAlert,
             camera, busLanes.onLocation(lat, lon, speedKmh, heading),
             average.onLocation(lat, lon, speedKmh, heading, loc.time),
             parking.onLocation(lat, lon, speedKmh, loc.time),
-            if (camera?.repeat == true) null else speeding.onLocation(lat, lon, speedKmh, heading))
+            if (watcher.approaching != null) null else speeding.onLocation(lat, lon, speedKmh, heading))
         val now0 = System.currentTimeMillis()
         for (a in alerts.filter { !it.repeat }) {
             val r = rank(a)
             if (r == 0) { once.addLast(a); continue }
-            // A limit change cuts whatever is playing; "מהירות תקינה" cuts everything, a limit change
-            // included (user request 2026-12-08). Waiting limit changes give way to the newer sentence.
+            // "מהירות תקינה" cuts everything, a limit change included (user request 2026-12-08). A limit change
+            // cuts only a speed message, which speaks of the old limit; it waits for the end of any other
+            // sentence, which would be heard in pieces (user request 2026-12-22). Waiting limit changes give
+            // way to the newer sentence. "התרעת מהירות פעילה" is neither cut nor preceded.
             once.removeAll { it.key == LimitWatcher.KEY }
             if (r == 2) once.removeAll { rank(it) == 2 }
-            once.addFirst(a)
-            if (speakingRank < r && (now0 < talkingUntil || now0 < beepsUntil)) cancelVoice()
+            val active = once.indexOfFirst { it.key == UpdateNotice.ACTIVE_KEY }
+            once.add(active + 1, a)
+            val cut = if (r == 2) speakingKey != UpdateNotice.ACTIVE_KEY else speakingKey in SPEED_KEYS
+            if (speakingRank < r && cut && (now0 < talkingUntil || now0 < beepsUntil)) cancelVoice()
         }
         // GPS once a second only near a camera or while an alert lasts; every [SLOW_MS] elsewhere.
-        val wantFast = alerts.isNotEmpty() || watcher.nearestM < if (fast) FAST_EXIT_M else FAST_ENTER_M
+        val wantFast = alerts.isNotEmpty() || watcher.approaching != null || watcher.nearestM < if (fast) FAST_EXIT_M else FAST_ENTER_M
         if (wantFast != fast) { fast = wantFast; requestLocation(saving = false) }
         val repeating = alerts.firstOrNull { it.repeat }
         val now = System.currentTimeMillis()
-        beeps.tick(once.map { it.key } + repeating?.key + speakingKey, now)
+        beeps.tick(once.map { it.key } + repeating?.key + watcher.approaching + speakingKey, now)
         // A camera silences the speed messages at once, until it is passed (user request 2026-11-02).
         // "מהירות תקינה" is not cut by a camera (user request 2026-12-08: it overrides every other message).
-        if (camera?.repeat == true && speakingKey in SPEED_KEYS && speakingRank < 2) cancelVoice()
+        if (watcher.approaching != null && speakingKey in SPEED_KEYS && speakingRank < 2) cancelVoice()
         if (now < talkingUntil || now < beepsUntil) return
         // Continuous: the next sentence (with fresh distance and speed) starts as soon as the last ends.
         val next = once.removeFirstOrNull() ?: repeating
         if (next == null) {
             speakingKey = null
-            if (ttsReady) restoreVolume()
+            if (ttsReady) releaseVolumeSoon()
             return
         }
         lastAlert = next.text
         // A sentence that says the limit is not followed by "מהירות מותרת" of the same limit (user request 2026-12-08).
         if (next.key != LimitWatcher.KEY) next.limit?.let { l ->
-            limits.heard(l)
+            limits.heard(l, now)
             once.removeAll { it.key == LimitWatcher.KEY && it.limit == l }
         }
         // Three beeps open every event, one beep before each further sentence of it (user requests 2026-11-02, 2026-11-08).
         speakingKey = next.key
         speakingRank = rank(next)
+        if (next.repeat) watcher.spoken(next.key)
         beepThenSpeak(next.text, beeps.forNext(next, now))
     }
 
@@ -514,6 +575,8 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun maximise() {
+        main.removeCallbacks(release); releasing = false
+        voiceLock.acquire(MAX_TALK_MS + 10_000L)
         // With a car hands-free connected the car's audio is left alone: no media volume, no audio focus.
         val car = carSpeaker() != null
         for (stream in if (car) intArrayOf(AudioManager.STREAM_ALARM) else intArrayOf(AudioManager.STREAM_ALARM, AudioManager.STREAM_MUSIC)) {
@@ -530,8 +593,22 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private var releasing = false
+
+    /**
+     * The volumes go back [RELEASE_MS] after the last sentence, not at once (user request 2026-12-22): the engine
+     * reports the end a little before the sound is over, and the volume went down and up between two sentences.
+     */
+    private fun releaseVolumeSoon() {
+        if (releasing || saved.isEmpty()) return
+        releasing = true
+        main.postDelayed(release, RELEASE_MS)
+    }
+
     /** Puts the volumes back once no alert is due (camera passed, speed back under the limit). */
     private fun restoreVolume() {
+        main.removeCallbacks(release); releasing = false
+        if (voiceLock.isHeld) voiceLock.release()
         for ((stream, v) in saved) runCatching { audio.setStreamVolume(stream, v, 0) }
         saved.clear()
         focus?.let { audio.abandonAudioFocusRequest(it) }
@@ -542,7 +619,7 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
      * Saves power when not driving (user requests 2026-10-29): after [IDLE_AFTER_MS] below
      * [DRIVING_KMH] with no alert due, location is switched off and the phone's significant-motion
      * sensor (a low-power hardware trigger, no app code runs while it waits) wakes the app when
-     * the phone starts to move; full-accuracy GPS once a second then comes back at once, so the
+     * the phone starts to move and [MotionGate] sees that the motion goes on; full-accuracy GPS once a second then comes back at once, so the
      * alerts work from the first fix above [DRIVING_KMH]. A wake that is not followed by a drive
      * confirmed by [DriveStart] (walking, a bump, a quick movement of the phone) goes back to saving
      * after [WAKE_IDLE_MS]. Phones without the sensor fall back to a balanced (network) fix every
@@ -560,7 +637,7 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         if (speedKmh >= DRIVING_KMH || lastDriving == 0L) lastDriving = now
         if (driving) wokeByMotion = false
         val idle = if (wokeByMotion) WAKE_IDLE_MS else IDLE_AFTER_MS
-        if (now - lastDriving > idle && once.isEmpty() && !(ttsReady && tts.isSpeaking)) {
+        if (now - lastDriving > idle && quiet()) {
             enterSaving()
             return true
         }
@@ -605,6 +682,8 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     /** Back to full-accuracy GPS after a motion trigger or movement in the fallback mode. */
     private fun wake() {
         lastDriving = System.currentTimeMillis()
+        main.removeCallbacks(wakeTimeout)
+        main.postDelayed(wakeTimeout, WAKE_IDLE_MS + 1000)
         wokeByMotion = true
         if (ttsReady && lastDriving - maxOf(ttsAt, spokeAt) > STALE_TTS_MS) connectTts()
         fast = true
@@ -625,6 +704,7 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
     /** Switches between full-accuracy GPS (every second or [SLOW_MS]) and the power-saving balanced mode. */
     private fun requestLocation(saving: Boolean) {
         motion?.let { sensors.cancelTriggerSensor(trigger, it) }
+        endMotionCheck()
         motionSensor = false
         markMode(saving)
         savingFrom = null
@@ -714,7 +794,9 @@ class AlertService : Service(), TextToSpeech.OnInitListener {
         private const val IDLE_AFTER_MS = 3 * 60_000L
         private const val SAVING_INTERVAL_MS = 15_000L
         private const val WAKE_M = 80f
-        private const val WAKE_IDLE_MS = 90_000L
+        private const val WAKE_IDLE_MS = 45_000L   // was 90 s (user request 2026-12-22)
+        private const val GATE_TIMEOUT_MS = 12_000L
+        private const val RELEASE_MS = 3000L
         private const val SLOW_MS = 2000L
         private const val FAST_ENTER_M = 1500.0  // 500 m alert range + 30 s at 120 km/h
         private const val FAST_EXIT_M = 2000.0

@@ -15,7 +15,14 @@ import kotlin.math.roundToInt
  *   we are more than [FORGET_M] away from it;
  * - cameras within [CLUSTER_M] of an announced camera (the opposite-direction twin,
  *   duplicate map points) are silent while that camera is remembered;
- * - a new camera starts only when two fixes confirm we are closing in on it.
+ * - a new camera starts only when two fixes confirm we are closing in on it;
+ * - only a camera that watches our direction of travel counts, not one of the opposite carriageway
+ *   or of a road that passes under or over ours (user request 2026-12-22, [Camera.approaches]).
+ *
+ * Pace (user request 2026-12-22): the alert is repeated by distance, not by time. The next sentence
+ * waits until the car covered the way it covers during one sentence at the limit, so a slow or
+ * standing car hears no more repeats than one at the limit does. The service reports what it began
+ * to say with [spoken].
  *
  * [passAt] marks the moment the car is [PASS_BEFORE_M] before an announced camera, for the pass
  * sound (user requests 2026-11-02, 2026-11-09).
@@ -28,7 +35,11 @@ data class Alert(val text: String, val repeat: Boolean, val key: String? = null,
 
 class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
     private class State(var lastDist: Double, var announced: Boolean = false, var passed: Boolean = false, var closing: Boolean = false,
-                        var beeped: Boolean = false)
+                        var beeped: Boolean = false) {
+        var saidAt: Double? = null    // distance when its alert was last spoken
+        var saidOver = false          // that alert was over the limit
+        var overExtra = false         // the one extra alert for going over the limit in between was used
+    }
 
     @Volatile private var cameras: List<Camera> = cameras
     @Volatile private var penalties: Penalties = penalties
@@ -52,6 +63,33 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
     var passAt: Pair<Long, Long>? = null
         private set
 
+    /** The key of the announced camera ahead, also while its next repeat waits ([paced]); null when none. */
+    var approaching: String? = null
+        private set
+    private var lastSpeed = 0.0
+
+    /** The service began to speak the alert [key]. */
+    fun spoken(key: String?) {
+        val id = key?.takeIf { it.startsWith(KEY) }?.removePrefix(KEY)?.toLongOrNull() ?: return
+        val s = states[id] ?: return
+        val over = isOver(cameras.firstOrNull { it.id == id }, lastSpeed)
+        if (over && !s.saidOver && s.saidAt != null) s.overExtra = true
+        s.saidAt = s.lastDist
+        s.saidOver = over
+    }
+
+    private fun isOver(c: Camera?, speedKmh: Double) = c?.limit?.let { speedKmh.roundToInt() > it } == true
+
+    /** True while the next repeat for [c] has to wait: too little way since the last one. */
+    private fun paced(c: Camera, s: State, text: String, speedKmh: Double): Boolean {
+        val at = s.saidAt ?: return false
+        // Went over the limit since the last sentence said it was fine: told at once, one time.
+        if (isOver(c, speedKmh) && !s.saidOver && !s.overExtra) return false
+        val limit = c.limit ?: if (c.urban) 50 else 90
+        val t = timing ?: DEFAULT_TIMING
+        return at - s.lastDist < limit / 3.6 * (t.until(text, 1) - t.fixAgeMs) / 1000
+    }
+
     /** Replaces the tables (data update from GitHub) without losing what was announced. */
     fun replaceTables(newCameras: List<Camera>, newPenalties: Penalties) {
         cameras = newCameras
@@ -65,6 +103,8 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
         val moving = speedKmh >= MIN_SPEED_KMH
         nearestM = dist.values.minOrNull() ?: Double.MAX_VALUE
         passAt = null
+        approaching = null
+        lastSpeed = speedKmh
         var gone: Long? = null
 
         // Forget only with hysteresis, so GPS jitter near the limit cannot re-arm a camera.
@@ -92,12 +132,16 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
 
         gone?.let { return Alert(NOT_AHEAD, repeat = false, key = "$KEY$it") }
 
-        // A camera already announced keeps talking until it is passed, even when stopped
-        // at a light (speed cameras) or when the heading jitters.
+        // A camera already announced is repeated until it is passed, at the pace of [paced], also
+        // when the heading jitters.
         all.filter { c -> dist.getValue(c.id) <= range(c) &&
                 states[c.id]?.let { it.announced && !it.passed } == true }
             .minByOrNull { dist.getValue(it.id) }
-            ?.let { return Alert(message(it, dist.getValue(it.id), speedKmh, beeps = 1), repeat = true, key = "$KEY${it.id}") }
+            ?.let {
+                val text = message(it, dist.getValue(it.id), speedKmh, beeps = 1)
+                approaching = "$KEY${it.id}"
+                return if (paced(it, states.getValue(it.id), text, speedKmh)) null else Alert(text, repeat = true, key = approaching)
+            }
 
         if (heading == null || !moving) return null
         val announced = all.filter { states[it.id]?.announced == true }
@@ -113,6 +157,7 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
         val state = states[candidate.id] ?: run { states[candidate.id] = State(d); return null }
         if (!state.closing) return null
         state.announced = true
+        approaching = "$KEY${candidate.id}"
         return Alert(message(candidate, d, speedKmh), repeat = true, key = "$KEY${candidate.id}")
     }
 
@@ -120,10 +165,9 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
 
     private fun isAhead(c: Camera, lat: Double, lon: Double, heading: Double): Boolean {
         if (Geo.angleDiff(heading, Geo.bearing(lat, lon, c.lat, c.lon)) > AHEAD_DEG) return false
-        // A camera facing across our road belongs to another road (crossing / parallel ramp).
-        val dir = c.direction ?: return true
-        val diff = Geo.angleDiff(heading, dir)
-        return diff <= 60 || diff >= 120
+        // A camera of the opposite carriageway or of another road (crossing, under a bridge) is not ours.
+        val ours = c.approaches ?: c.direction?.let { listOf(it) } ?: return true
+        return ours.any { Geo.angleDiff(heading, it) <= WATCHED_DEG }
     }
 
     /**
@@ -173,6 +217,9 @@ class CameraWatcher(cameras: List<Camera>, penalties: Penalties) {
         const val FORGET_M = 1000.0
         const val CLUSTER_M = 300.0
         const val AHEAD_DEG = 35.0
+        /** Our heading may differ this much from the one the camera watches (a bend before it). */
+        const val WATCHED_DEG = 50.0
+        private val DEFAULT_TIMING = SpeechTiming()
         const val MIN_SPEED_KMH = 10.0
         const val STOP_KMH = 5.0
         const val OK = "מהירות תקינה."

@@ -12,6 +12,8 @@ data class Camera(
     val direction: Double?, // degrees, null when unknown
     val urban: Boolean,
     val kind: Kind = Kind.SPEED,
+    /** Travel headings of the traffic it watches (tools/fetch_cameras.py); null in data older than 2026-12-22. */
+    val approaches: List<Double>? = null,
 ) {
     /** SPEED: a regular (spot) speed camera; AVERAGE: a camera of an average-speed section. */
     enum class Kind { SPEED, RED_LIGHT, AVERAGE }
@@ -152,6 +154,8 @@ object Database {
                     "average" -> Camera.Kind.AVERAGE
                     else -> Camera.Kind.SPEED
                 },
+                approaches = c.optJSONArray("approaches")?.let { h -> (0 until h.length()).map { h.getDouble(it) } }
+                    ?.takeIf { it.isNotEmpty() },
             )
         }
     }
